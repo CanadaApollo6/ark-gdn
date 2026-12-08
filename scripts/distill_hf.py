@@ -6,8 +6,9 @@ Runs the 3-stage MOHAWK/RAD-style distillation pipeline:
   Stage 2: Per-token router + log-mass gate calibration to target_kv_budget (default 10%).
   Stage 3: End-to-end KL + CE recovery against the frozen original teacher.
 
-Verifies step-0 all_kv exactness before training, reports perplexity + PagedArkCache VRAM
-savings after conversion, and exports a clean M3TiS safetensors directory.
+Verifies step-0 all_kv RoPE parity (exact in FP32, KL/argmax-gated in BF16) before training,
+reports perplexity + PagedArkCache VRAM savings after conversion, and exports a clean M3TiS
+safetensors directory.
 """
 from __future__ import annotations
 
@@ -79,7 +80,7 @@ def main() -> None:
     p.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
     p.add_argument("--dataset-config", default="sample-10BT")
     p.add_argument("--seq-len", type=int, default=1024)
-    p.add_argument("--batch-size", type=int, default=2)
+    p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--kv-budget", type=float, default=0.10)
     p.add_argument("--gdn-lora-rank", type=int, default=32)
     p.add_argument("--stage1-steps", type=int, default=300)
@@ -140,24 +141,28 @@ def main() -> None:
         f"kl={step0_kl:.6f} argmax={100*step0_argmax:.2f}% | teacher PPL: {teacher_ppl:.3f}"
     )
     if dtype == torch.bfloat16:
-        assert step0_kl < 0.05 and step0_mean < 0.20, (
+        assert step0_kl < 0.01 and step0_mean < 0.15 and step0_argmax >= 0.95, (
             f"Step-0 BF16 parity failed: kl={step0_kl:.6f}, mean={step0_mean:.5f}, argmax={step0_argmax:.4f}"
         )
     else:
         assert step0_max < 1e-2, f"Step-0 FP32 parity failed: max={step0_max:.5f}"
     step0_diff = step0_max
 
-    m1 = stage1_gdn_transfer(student, stream, max_steps=args.stage1_steps, amp_dtype=dtype)
-    print(f"[Stage 1] steps={m1.steps} loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}")
+    try:
+        m1 = stage1_gdn_transfer(student, stream, max_steps=args.stage1_steps, amp_dtype=dtype)
+        print(f"[Stage 1] steps={m1.steps} loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}")
 
-    m2 = stage2_router_calibration(student, stream, max_steps=args.stage2_steps, amp_dtype=dtype)
-    print(f"[Stage 2] steps={m2.steps} loss {m2.start_loss:.4f} -> {m2.end_loss:.4f} | kv={100*m2.realized_kv_fraction:.1f}%")
+        m2 = stage2_router_calibration(student, stream, max_steps=args.stage2_steps, amp_dtype=dtype)
+        print(f"[Stage 2] steps={m2.steps} loss {m2.start_loss:.4f} -> {m2.end_loss:.4f} | kv={100*m2.realized_kv_fraction:.1f}%")
 
-    m3 = stage3_e2e_recovery(
-        student, stream, teacher=teacher, max_steps=args.stage3_steps,
-        unfreeze_mlp=args.unfreeze_mlp_stage3, amp_dtype=dtype,
-    )
-    print(f"[Stage 3] steps={m3.steps} loss {m3.start_loss:.4f} -> {m3.end_loss:.4f} | kv={100*m3.realized_kv_fraction:.1f}%")
+        m3 = stage3_e2e_recovery(
+            student, stream, teacher=teacher, max_steps=args.stage3_steps,
+            unfreeze_mlp=args.unfreeze_mlp_stage3, amp_dtype=dtype,
+        )
+        print(f"[Stage 3] steps={m3.steps} loss {m3.start_loss:.4f} -> {m3.end_loss:.4f} | kv={100*m3.realized_kv_fraction:.1f}%")
+    finally:
+        if hasattr(stream, "close"):
+            stream.close()
 
     # Export immediately after stage 3 so distilled weights are safe even if a late eval fails.
     out_path = export_for_m3tis(student, args.out_dir)

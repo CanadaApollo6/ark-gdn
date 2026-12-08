@@ -7,11 +7,12 @@ occupies each answer slot in `input_ids`) and prints the exact no-binding Bayes 
 (`100 / num_pairs`%) beside ID and OOD accuracy.
 
 Compares:
-  - ark_gdn     (Ark v2: GDN + packed RoPE/FoX exponential + log-mean-exp gate + residual-KL router)
-  - ark_v1      (Ark v1: 1+elu scalar linear + packed FoX exponential + KL router)
-  - gdn_hybrid  (1:4 GDN:Attention layer hybrid)
-  - gdn_only    (pure GDN with width-4 causal ShortConv)
-  - full_attn   (standard RoPE GQA Transformer)
+  - ark_gdn       (Ark v2: continuous GDN + packed RoPE/FoX exponential + log-mean-exp gate + residual-KL router)
+  - ark_gdn_excl  (Ark v2 ablation with exclusive beta*(1-keep_mask) GDN masking)
+  - ark_v1        (Ark v1: 1+elu scalar linear + packed FoX exponential + KL router)
+  - gdn_hybrid    (1:4 GDN:Attention layer hybrid)
+  - gdn_only      (pure GDN with width-4 causal ShortConv)
+  - full_attn     (standard RoPE GQA Transformer)
 """
 from __future__ import annotations
 
