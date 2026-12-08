@@ -3,6 +3,7 @@ import torch
 
 from ark_gdn.config import ArkGDNConfig
 from ark_gdn.distill import (
+    chunked_logit_kl,
     convert_hf_causal_lm,
     export_for_m3tis,
     stage1_gdn_transfer,
@@ -63,7 +64,7 @@ def test_path_b_qwen3_conversion_exactness_and_3stage_distill(tmp_path) -> None:
 
     # Reload weights into a fresh ArkGDNForCausalLM and verify identical logits
     meta = (out_dir / "config.json").read_text()
-    assert '"m3tis_export_version": 1' in meta
+    assert '"m3tis_export_version": 2' in meta
     cfg_dict = __import__("json").loads(meta)
     for extra in ("architectures", "model_type", "m3tis_export_version"):
         cfg_dict.pop(extra, None)
@@ -130,3 +131,29 @@ def test_path_b_rejects_scaled_rope_and_keeps_fp32_master_weights_from_bf16_teac
     assert (student.layers[0].attn_norm.weight - before_norm).abs().max().item() > 0.0
     assert (student.layers[0].mixer.q_norm.weight - before_qnorm).abs().max().item() > 0.0
     assert (student.layers[0].mixer.A_log - before_alog).abs().max().item() > 0.0
+
+
+def test_chunked_logit_kl_matches_exact_kl_forward_and_backward() -> None:
+    torch.manual_seed(11)
+    s1 = torch.randn(2, 37, 113, device=DEVICE, requires_grad=True)
+    s2 = s1.detach().clone().requires_grad_(True)
+    t = torch.randn(2, 37, 113, device=DEVICE)
+    labels = torch.randint(0, 113, (2, 37), device=DEVICE)
+    labels[0, 5] = -100
+
+    ref_kl = torch.nn.functional.kl_div(
+        torch.nn.functional.log_softmax(s1.float(), dim=-1),
+        torch.nn.functional.softmax(t.float(), dim=-1),
+        reduction="batchmean",
+    ) / s1.shape[1]
+    ref_ce = torch.nn.functional.cross_entropy(
+        s1[:, :-1, :].reshape(-1, 113), labels[:, 1:].reshape(-1), ignore_index=-100
+    )
+    ref = 0.5 * ref_kl + ref_ce
+    got = chunked_logit_kl(s2, t, labels=labels, kl_weight=0.5, chunk_tokens=16)
+
+    assert torch.allclose(got, ref, atol=1e-6, rtol=1e-5)
+    ref.backward()
+    got.backward()
+    assert s1.grad is not None and s2.grad is not None
+    assert torch.allclose(s2.grad, s1.grad, atol=1e-6, rtol=1e-5)

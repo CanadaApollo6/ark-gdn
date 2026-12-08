@@ -170,29 +170,43 @@ def evaluate_recall(
             noise_kept += float(km_h[~nm].sum().item())
             noise_cnt += float((~nm).sum().item())
 
+    if lin_fracs:
+        kv_pct = 100.0 * (1.0 - (sum(lin_fracs) / len(lin_fracs)))
+    else:
+        kv_layers = sum(1 for blk in model.layers if blk.mixer.mixer_type == "full_attn")
+        kv_pct = 100.0 * kv_layers / max(len(model.layers), 1)
     return {
         "acc_pct": 100.0 * correct / max(total, 1),
         "no_binding_floor_pct": 100.0 / num_pairs,
-        "kv_pct": 100.0 * (1.0 - (sum(lin_fracs) / len(lin_fracs))) if lin_fracs else 100.0,
+        "kv_pct": kv_pct,
         "needle_kv_pct": 100.0 * needle_kept / max(needle_cnt, 1.0) if needle_cnt > 0 else 100.0,
         "noise_kv_pct": 100.0 * noise_kept / max(noise_cnt, 1.0) if noise_cnt > 0 else 100.0,
     }
 
 
 def run_arm(
-    mixer_type: MixerType,
+    arm_name: str,
+    seed: int,
     args: argparse.Namespace,
     device: torch.device,
 ) -> dict:
-    torch.manual_seed(args.seed)
+    torch.manual_seed(seed)
     if device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
+        torch.cuda.manual_seed_all(seed)
+
+    if arm_name == "ark_gdn_excl":
+        mixer_type: MixerType = "ark_gdn"
+        excl = True
+    else:
+        mixer_type = arm_name  # type: ignore[assignment]
+        excl = args.gdn_exclusive_mask
 
     cfg = ArkGDNConfig.preset(
         args.preset,
         vocab_size=args.vocab_size,
         mixer_type=mixer_type,
         pos_encoding=args.pos_encoding,
+        gdn_exclusive_mask=excl,
         target_kv_budget=args.kv_budget,
         router_loss_mode=args.router_loss_mode,
         num_aux_queries=args.aux_queries,
@@ -252,7 +266,7 @@ def run_arm(
             )
             lm_v = float(out.lm_loss.item()) if out.lm_loss is not None else 0.0
             aux_v = float(out.approx_loss.item()) if out.approx_loss is not None else 0.0
-            print(f"  [{mixer_type:10s}] step {step:4d}/{args.steps} | lm={lm_v:.4f} aux={aux_v:.4f} {kv_str} lam={ctrl.lambda_budget:.2f}")
+            print(f"  [{arm_name:12s} s={seed}] step {step:4d}/{args.steps} | lm={lm_v:.4f} aux={aux_v:.4f} {kv_str} lam={ctrl.lambda_budget:.2f}")
 
     elapsed = time.perf_counter() - t0
 
@@ -295,7 +309,10 @@ def run_arm(
         )["acc_pct"]
 
     return {
+        "arm": arm_name,
+        "seed": seed,
         "mixer_type": mixer_type,
+        "gdn_exclusive_mask": excl,
         "pos_encoding": cfg.pos_encoding,
         "params": n_params,
         "train_sec": round(elapsed, 2),
@@ -315,11 +332,20 @@ def run_arm(
     }
 
 
+def _avg_opt(rows: list[dict], key: str) -> float | None:
+    vals = [r[key] for r in rows if r[key] is not None]
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Path A Leak-Free Multi-Key Associative Recall Bakeoff")
-    p.add_argument("--arms", nargs="+", default=["ark_gdn", "ark_v1", "gdn_hybrid", "gdn_only", "full_attn"])
+    p.add_argument(
+        "--arms",
+        nargs="+",
+        default=["ark_gdn", "ark_gdn_excl", "ark_v1", "gdn_hybrid", "gdn_only", "full_attn"],
+    )
     p.add_argument("--preset", default="tiny", choices=["tiny", "150m"])
-    p.add_argument("--steps", type=int, default=1200)
+    p.add_argument("--steps", type=int, default=800)
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--seq-len", type=int, default=128)
     p.add_argument("--num-pairs", type=int, default=8)
@@ -332,10 +358,11 @@ def main() -> None:
     p.add_argument("--eval-batches", type=int, default=16)
     p.add_argument("--kv-budget", type=float, default=0.18)
     p.add_argument("--pos-encoding", default="rope", choices=["rope", "fox", "nope"])
+    p.add_argument("--gdn-exclusive-mask", action="store_true", help="Force exclusive beta*(1-r) masking on ark_gdn")
     p.add_argument("--aux-queries", type=int, default=16)
     p.add_argument("--router-loss-mode", default="gdn_residual_kl", choices=["gdn_residual_kl", "actual_gdn_kl"])
     p.add_argument("--lr", type=float, default=1.5e-3)
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     p.add_argument("--out-json", type=str, default=None)
     args = p.parse_args()
 
@@ -344,35 +371,68 @@ def main() -> None:
     ood_floor = 100.0 / args.eval_pairs
     print(
         f"Device: {device} | train T={args.seq_len} ({args.num_pairs} pairs, floor={id_floor:.1f}%, B={args.batch_size}) | "
-        f"OOD T={args.eval_len} ({args.eval_pairs} pairs, floor={ood_floor:.1f}%) | kv_budget={args.kv_budget:.0%} | pos={args.pos_encoding}"
+        f"OOD T={args.eval_len} ({args.eval_pairs} pairs, floor={ood_floor:.1f}%) | "
+        f"kv_budget={args.kv_budget:.0%} | pos={args.pos_encoding} | seeds={args.seeds}"
     )
 
-    results = []
+    results: list[dict] = []
     for arm in args.arms:
-        print(f"\n=== Running {arm} ===")
-        results.append(run_arm(arm, args, device))
+        for seed in args.seeds:
+            print(f"\n=== Running {arm} (seed={seed}) ===")
+            results.append(run_arm(arm, seed, args, device))
 
-    print("\n" + "=" * 134)
+    print("\n" + "=" * 140)
     print(
-        f"{'Model':11s} | {'Pos':4s} | {'Params':>7s} | {'ID Acc':>7s} (flr) | {'OOD Acc':>7s} (flr) | {'KV Kept':>7s} | "
+        f"{'Arm':12s} | {'Seed':>4s} | {'Pos':4s} | {'ID Acc':>7s} (flr) | {'OOD Acc':>7s} (flr) | {'KV Kept':>7s} | "
         f"{'NeedleKV':>8s} | {'NoiseKV':>7s} | {'All-Rec':>7s} | {'All-KV':>7s} | {'Time':>6s}"
     )
-    print("-" * 134)
+    print("-" * 140)
     for r in results:
         rec = f"{r['acc_all_recurrent_pct']:6.1f}%" if r["acc_all_recurrent_pct"] is not None else "    n/a"
         akv = f"{r['acc_all_kv_pct']:6.1f}%" if r["acc_all_kv_pct"] is not None else "    n/a"
         nkv = f"{r['needle_kv_pct']:7.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "     n/a"
         dkv = f"{r['noise_kv_pct']:6.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "    n/a"
         print(
-            f"{r['mixer_type']:11s} | {r['pos_encoding']:4s} | {r['params']/1e6:6.2f}M | "
+            f"{r['arm']:12s} | {r['seed']:4d} | {r['pos_encoding']:4s} | "
             f"{r['acc_id_pct']:6.1f}% ({r['floor_id_pct']:4.1f}) | {r['acc_ood_pct']:6.1f}% ({r['floor_ood_pct']:4.1f}) | "
             f"{r['kv_id_pct']:6.1f}% | {nkv} | {dkv} | {rec} | {akv} | {r['train_sec']:5.1f}s"
         )
-    print("=" * 134)
+
+    summary = []
+    if len(args.seeds) > 1:
+        print("-" * 140)
+        print(f"Mean across {len(args.seeds)} seeds ({args.seeds}):")
+        for arm in args.arms:
+            rows = [r for r in results if r["arm"] == arm]
+            s = {
+                "arm": arm,
+                "pos_encoding": rows[0]["pos_encoding"],
+                "params": rows[0]["params"],
+                "acc_id_pct": round(sum(r["acc_id_pct"] for r in rows) / len(rows), 2),
+                "acc_ood_pct": round(sum(r["acc_ood_pct"] for r in rows) / len(rows), 2),
+                "kv_id_pct": round(sum(r["kv_id_pct"] for r in rows) / len(rows), 2),
+                "needle_kv_pct": round(sum(r["needle_kv_pct"] for r in rows) / len(rows), 2),
+                "noise_kv_pct": round(sum(r["noise_kv_pct"] for r in rows) / len(rows), 2),
+                "acc_all_recurrent_pct": _avg_opt(rows, "acc_all_recurrent_pct"),
+                "acc_all_kv_pct": _avg_opt(rows, "acc_all_kv_pct"),
+                "train_sec": round(sum(r["train_sec"] for r in rows) / len(rows), 2),
+            }
+            summary.append(s)
+            rec = f"{s['acc_all_recurrent_pct']:6.1f}%" if s["acc_all_recurrent_pct"] is not None else "    n/a"
+            akv = f"{s['acc_all_kv_pct']:6.1f}%" if s["acc_all_kv_pct"] is not None else "    n/a"
+            nkv = f"{s['needle_kv_pct']:7.1f}%" if rows[0]["mixer_type"] in ("ark_gdn", "ark_v1") else "     n/a"
+            dkv = f"{s['noise_kv_pct']:6.1f}%" if rows[0]["mixer_type"] in ("ark_gdn", "ark_v1") else "    n/a"
+            print(
+                f"{s['arm']:12s} | mean | {s['pos_encoding']:4s} | "
+                f"{s['acc_id_pct']:6.1f}% ({id_floor:4.1f}) | {s['acc_ood_pct']:6.1f}% ({ood_floor:4.1f}) | "
+                f"{s['kv_id_pct']:6.1f}% | {nkv} | {dkv} | {rec} | {akv} | {s['train_sec']:5.1f}s"
+            )
+    print("=" * 140)
 
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.out_json).write_text(json.dumps(results, indent=2) + "\n")
+        payload = {"seeds": args.seeds, "runs": results, "summary": summary}
+        Path(args.out_json).write_text(json.dumps(payload, indent=2) + "\n")
         print(f"Saved results to {args.out_json}")
 
 

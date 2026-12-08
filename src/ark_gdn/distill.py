@@ -123,7 +123,93 @@ def convert_hf_causal_lm(
     return student
 
 
+class _ChunkedLogitKL(torch.autograd.Function):
+    """Exact token-mean KL + optional causal CE without materializing full FP32 [B, T, V] intermediates."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx,
+        student_logits: torch.Tensor,
+        teacher_logits: torch.Tensor,
+        ce_targets: torch.Tensor | None,
+        kl_weight: float,
+        chunk_tokens: int = 256,
+    ) -> torch.Tensor:
+        s_flat = student_logits.reshape(-1, student_logits.shape[-1])
+        t_flat = teacher_logits.reshape(-1, teacher_logits.shape[-1])
+        y_flat = ce_targets.reshape(-1) if ce_targets is not None else None
+        n_kl = s_flat.shape[0]
+        n_ce = int((y_flat != -100).sum().item()) if y_flat is not None else 0
+
+        kl_sum = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+        ce_sum = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+        for start in range(0, n_kl, chunk_tokens):
+            end = min(start + chunk_tokens, n_kl)
+            log_q = F.log_softmax(s_flat[start:end].float(), dim=-1)
+            p = F.softmax(t_flat[start:end].float(), dim=-1)
+            kl_sum = kl_sum + F.kl_div(log_q, p, reduction="sum")
+            if y_flat is not None and n_ce > 0:
+                ce_sum = ce_sum + F.nll_loss(log_q, y_flat[start:end], ignore_index=-100, reduction="sum")
+
+        ctx.save_for_backward(student_logits, teacher_logits, ce_targets)
+        ctx.kl_weight = kl_weight
+        ctx.n_ce = n_ce
+        ctx.chunk_tokens = chunk_tokens
+        total = kl_weight * (kl_sum / max(n_kl, 1))
+        if y_flat is not None and n_ce > 0:
+            total = total + (ce_sum / n_ce)
+        return total
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
+        student_logits, teacher_logits, ce_targets = ctx.saved_tensors
+        chunk_tokens = ctx.chunk_tokens
+        s_flat = student_logits.reshape(-1, student_logits.shape[-1])
+        t_flat = teacher_logits.reshape(-1, teacher_logits.shape[-1])
+        y_flat = ce_targets.reshape(-1) if ce_targets is not None else None
+        n_kl = s_flat.shape[0]
+        n_ce = ctx.n_ce
+
+        grad_flat = torch.empty_like(s_flat)
+        g = grad_output.float()
+        kl_scale = g * ctx.kl_weight / max(n_kl, 1)
+        ce_scale = g / n_ce if n_ce > 0 else None
+
+        for start in range(0, n_kl, chunk_tokens):
+            end = min(start + chunk_tokens, n_kl)
+            q = F.softmax(s_flat[start:end].float(), dim=-1)
+            p = F.softmax(t_flat[start:end].float(), dim=-1)
+            grad_c = (q - p) * kl_scale
+            if y_flat is not None and ce_scale is not None:
+                y_c = y_flat[start:end]
+                valid = y_c != -100
+                if valid.any():
+                    idx = valid.nonzero(as_tuple=True)[0]
+                    grad_c[idx] += q[idx] * ce_scale
+                    grad_c[idx, y_c[idx]] -= ce_scale
+            grad_flat[start:end] = grad_c.to(s_flat.dtype)
+        return grad_flat.view_as(student_logits), None, None, None, None
+
+
+def chunked_logit_kl(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    *,
+    labels: torch.Tensor | None = None,
+    kl_weight: float = 1.0,
+    chunk_tokens: int = 256,
+) -> torch.Tensor:
+    ce_targets: torch.Tensor | None = None
+    if labels is not None:
+        ce_targets = torch.full_like(labels, -100)
+        ce_targets[:, :-1] = labels[:, 1:]
+    return _ChunkedLogitKL.apply(  # type: ignore[return-value]
+        student_logits, teacher_logits.detach(), ce_targets, float(kl_weight), chunk_tokens
+    )
+
+
 def _set_trainable(model: ArkGDNForCausalLM, patterns: tuple[str, ...]) -> list[nn.Parameter]:
+    model.zero_grad(set_to_none=True)
     params: list[nn.Parameter] = []
     for name, p in model.named_parameters():
         keep = any(pat in name for pat in patterns)
@@ -217,11 +303,13 @@ def stage1_gdn_transfer(
         opt.step()
 
         val = float(loss.item())
+        del teacher_inputs, teacher_attn_outs, layer_losses, loss
         if steps == 0:
             first_loss = val
         last_loss = val
         steps += 1
 
+    student.zero_grad(set_to_none=True)
     return DistillStageMetrics("stage1_gdn_transfer", steps, first_loss, last_loss, realized_kv_fraction=0.0)
 
 
@@ -259,7 +347,7 @@ def stage2_router_calibration(
         opt.zero_grad(set_to_none=True)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            teacher_logits = student(input_ids, force_routing="all_kv").logits.float()
+            teacher_logits = student(input_ids, force_routing="all_kv").logits.detach()
 
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             out = student(
@@ -268,11 +356,7 @@ def stage2_router_calibration(
                 force_routing="learned",
                 compute_aux=True,
             )
-            kl_logits = F.kl_div(
-                F.log_softmax(out.logits.float(), dim=-1),
-                F.softmax(teacher_logits, dim=-1),
-                reduction="batchmean",
-            ) / input_ids.shape[1]
+            kl_logits = chunked_logit_kl(out.logits, teacher_logits)
             loss = kl_logits + (out.total_loss if out.total_loss is not None else 0.0)
 
         loss.backward()
@@ -284,11 +368,13 @@ def stage2_router_calibration(
             last_kv = 1.0 - out.realized_linear_fraction
 
         val = float(loss.item())
+        del teacher_logits, out, kl_logits, loss
         if steps == 0:
             first_loss = val
         last_loss = val
         steps += 1
 
+    student.zero_grad(set_to_none=True)
     return DistillStageMetrics("stage2_router_calibration", steps, first_loss, last_loss, realized_kv_fraction=last_kv)
 
 
@@ -310,6 +396,7 @@ def stage3_e2e_recovery(
     only when `teacher` is None.
     """
     if unfreeze_mlp:
+        student.zero_grad(set_to_none=True)
         for p in student.parameters():
             p.requires_grad_(True)
     else:
@@ -342,25 +429,21 @@ def stage3_e2e_recovery(
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             if teacher is not None:
-                teacher_logits = teacher(input_ids).logits.float()
+                teacher_logits = teacher(input_ids).logits.detach()
             else:
-                teacher_logits = student(input_ids, force_routing="all_kv").logits.float()
+                teacher_logits = student(input_ids, force_routing="all_kv").logits.detach()
 
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             out = student(
                 input_ids,
-                labels=input_ids,
                 lambda_budget=ctrl.lambda_budget,
                 force_routing="learned",
                 compute_aux=True,
             )
-            kl_logits = F.kl_div(
-                F.log_softmax(out.logits.float(), dim=-1),
-                F.softmax(teacher_logits, dim=-1),
-                reduction="batchmean",
-            ) / input_ids.shape[1]
-            assert out.total_loss is not None
-            loss = out.total_loss + kl_weight * kl_logits
+            distill_loss = chunked_logit_kl(
+                out.logits, teacher_logits, labels=input_ids, kl_weight=kl_weight
+            )
+            loss = distill_loss + (out.total_loss if out.total_loss is not None else 0.0)
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
@@ -371,11 +454,13 @@ def stage3_e2e_recovery(
             last_kv = 1.0 - out.realized_linear_fraction
 
         val = float(loss.item())
+        del teacher_logits, out, distill_loss, loss
         if steps == 0:
             first_loss = val
         last_loss = val
         steps += 1
 
+    student.zero_grad(set_to_none=True)
     return DistillStageMetrics("stage3_e2e_recovery", steps, first_loss, last_loss, realized_kv_fraction=last_kv)
 
 
@@ -387,7 +472,7 @@ def export_for_m3tis(model: ArkGDNForCausalLM, out_dir: str | Path) -> Path:
     meta = model.config.to_dict()
     meta["architectures"] = ["ArkGDNForCausalLM"]
     meta["model_type"] = "ark_gdn"
-    meta["m3tis_export_version"] = 1
+    meta["m3tis_export_version"] = 2
     (out_path / "config.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     state = {k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}

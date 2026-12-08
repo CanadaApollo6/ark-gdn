@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Ark v2: Attention Routing Kernels with Gated DeltaNet, RoPE-preserving paged KV, and MOHAWK/RAD-style distillation"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 dependencies = [
     "torch>=2.5",
     "triton>=3.0",

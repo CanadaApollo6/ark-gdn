@@ -9,14 +9,25 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 DTYPE = torch.bfloat16 if DEVICE.type == "cuda" else torch.float32
 
 
-@pytest.mark.parametrize("mixer_type", ["ark_gdn", "ark_v1", "gdn_hybrid", "gdn_only", "full_attn"])
-def test_prefill_plus_decode_matches_full_forward(mixer_type: str) -> None:
+@pytest.mark.parametrize(
+    "mixer_type,gdn_exclusive_mask",
+    [
+        ("ark_gdn", False),
+        ("ark_gdn", True),
+        ("ark_v1", False),
+        ("gdn_hybrid", False),
+        ("gdn_only", False),
+        ("full_attn", False),
+    ],
+)
+def test_prefill_plus_decode_matches_full_forward(mixer_type: str, gdn_exclusive_mask: bool) -> None:
     """Prefill T_p tokens then decode T_d tokens via PagedArkCache matches full T_p+T_d forward."""
     torch.manual_seed(7)
     cfg = ArkGDNConfig.preset(
         "tiny",
         num_hidden_layers=4,
         mixer_type=mixer_type,  # type: ignore[arg-type]
+        gdn_exclusive_mask=gdn_exclusive_mask,
         target_kv_budget=0.25,
         router_bias_init=-0.5,
     )
@@ -71,14 +82,20 @@ def test_gdn_beta_zero_mask_decays_without_writing() -> None:
     assert (new_state.float() - expected).abs().max().item() < 1e-5
 
 
-@pytest.mark.parametrize("router_loss_mode", ["gdn_residual_kl", "actual_gdn_kl"])
-def test_gradient_isolation_between_router_and_backbone(router_loss_mode: str) -> None:
+@pytest.mark.parametrize(
+    "gdn_exclusive_mask,router_loss_mode",
+    [(False, "gdn_residual_kl"), (True, "gdn_residual_kl"), (True, "actual_gdn_kl")],
+)
+def test_gradient_isolation_between_router_and_backbone(
+    gdn_exclusive_mask: bool, router_loss_mode: str
+) -> None:
     """Router receives gradient ONLY from aux+budget loss; backbone receives gradient ONLY from LM loss."""
     torch.manual_seed(11)
     cfg = ArkGDNConfig.preset(
         "tiny",
         num_hidden_layers=2,
         mixer_type="ark_gdn",
+        gdn_exclusive_mask=gdn_exclusive_mask,
         router_loss_mode=router_loss_mode,  # type: ignore[arg-type]
         detach_router_inputs=True,
         target_kv_budget=0.10,

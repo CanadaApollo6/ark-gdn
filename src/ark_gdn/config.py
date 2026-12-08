@@ -45,6 +45,8 @@ class ArkGDNConfig:
     router_bias_init: float = 0.0
     target_kv_budget: float = 0.10
     num_aux_queries: int = 10
+    # Note: actual_gdn_kl only differs from gdn_residual_kl when gdn_exclusive_mask=True
+    # (when False, the forward GDN output is already unmasked).
     router_loss_mode: RouterLossMode = "gdn_residual_kl"
     detach_router_inputs: bool = True
     alignment_weight: float = 1.0
