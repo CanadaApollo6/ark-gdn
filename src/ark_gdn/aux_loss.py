@@ -28,6 +28,7 @@ def ark_gdn_router_loss(
     query_idx: torch.Tensor,
     *,
     log_f_cum: torch.Tensor | None = None,
+    teacher_norm: torch.nn.Module | None = None,
     bg_temp: float = 0.25,
     detach_backbone: bool = True,
 ) -> torch.Tensor:
@@ -79,6 +80,9 @@ def ark_gdn_router_loss(
     p_exp = torch.softmax(logits_causal, dim=-1)
     p_bg = torch.softmax((bg_temp * logits).masked_fill(~causal, -math.inf), dim=-1)
     o_teacher = torch.matmul(p_exp, v_rep)                         # [B, H_q, Q, D]
+    if teacher_norm is not None:
+        with torch.no_grad():
+            o_teacher = teacher_norm(o_teacher).float()
 
     # Mean-normalized detached GDN recall error weight per sampled (batch, head, query)
     err_sq = (o_teacher - o_gdn_s).pow(2).sum(dim=-1)

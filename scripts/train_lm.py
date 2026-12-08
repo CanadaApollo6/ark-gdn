@@ -55,15 +55,20 @@ def stream_hf_tokens(
                     batch = []
 
 
-def stream_bin_tokens(path: Path, seq_len: int, batch_size: int, seed: int = 0) -> Iterator[torch.Tensor]:
+def stream_bin_tokens(path: Path, seq_len: int, batch_size: int, seed: int = 0) -> tuple[Iterator[torch.Tensor], int]:
     arr = np.memmap(path, dtype=np.uint16, mode="r")
+    max_tok = int(arr.max()) if len(arr) > 0 else 0
     rng = np.random.default_rng(seed)
     max_start = len(arr) - seq_len - 1
     assert max_start > 0, f"token file {path} shorter than seq_len={seq_len}"
-    while True:
-        starts = rng.integers(0, max_start, size=batch_size)
-        batch = np.stack([arr[s : s + seq_len].astype(np.int64) for s in starts])
-        yield torch.from_numpy(batch)
+
+    def _gen() -> Iterator[torch.Tensor]:
+        while True:
+            starts = rng.integers(0, max_start, size=batch_size)
+            batch = np.stack([arr[s : s + seq_len].astype(np.int64) for s in starts])
+            yield torch.from_numpy(batch)
+
+    return _gen(), max_tok
 
 
 def main() -> None:
@@ -84,8 +89,10 @@ def main() -> None:
     p.add_argument("--dataset-config", default="sample-10BT")
     p.add_argument("--tokenizer", default="Qwen/Qwen2.5-0.5B")
     p.add_argument("--token-bin", type=str, default=None, help="Optional local uint16 token memmap file")
+    p.add_argument("--vocab-size", type=int, default=None, help="Override vocab size (validated against --token-bin)")
     p.add_argument("--save-dir", type=str, default="checkpoints/path_a")
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--keep-last-ckpts", type=int, default=2, help="Max step_*.pt checkpoints to keep (0 = keep all)")
     p.add_argument("--log-every", type=int, default=20)
     p.add_argument("--resume", type=str, default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -95,17 +102,32 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
+    resume_ckpt = torch.load(args.resume, map_location=device, weights_only=False) if args.resume else None
+    start_step = int(resume_ckpt["step"]) if resume_ckpt is not None else 0
+
     if args.token_bin:
-        data_iter = stream_bin_tokens(Path(args.token_bin), args.seq_len, args.batch_size, seed=args.seed)
-        vocab_size = 32_000
+        data_iter, max_tok = stream_bin_tokens(
+            Path(args.token_bin), args.seq_len, args.batch_size, seed=args.seed + start_step
+        )
+        vocab_size = args.vocab_size if args.vocab_size is not None else max(32_000, max_tok + 1)
+        if max_tok >= vocab_size:
+            raise ValueError(
+                f"token file {args.token_bin} contains token id {max_tok} >= vocab_size={vocab_size}; "
+                f"pass --vocab-size {max_tok + 1} or larger"
+            )
     else:
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(args.tokenizer)
-        vocab_size = len(tok)
+        vocab_size = args.vocab_size if args.vocab_size is not None else len(tok)
         data_iter = stream_hf_tokens(
             args.dataset, args.dataset_config, args.tokenizer, args.seq_len, args.batch_size
         )
+        if start_step > 0:
+            skip_batches = start_step * args.grad_accum
+            print(f"Advancing HF stream by {skip_batches} micro-batches to match step {start_step}...")
+            for _ in range(skip_batches):
+                next(data_iter)
 
     cfg = ArkGDNConfig.preset(
         args.preset,
@@ -127,14 +149,13 @@ def main() -> None:
         lambda_max=cfg.budget_lambda_max,
     )
 
-    start_step = 0
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model"])
-        opt.load_state_dict(ckpt["opt"])
-        ctrl.lambda_budget = ckpt["lambda_budget"]
-        start_step = ckpt["step"]
-        print(f"Resumed from {args.resume} at step {start_step}")
+    if resume_ckpt is not None:
+        model.load_state_dict(resume_ckpt["model"])
+        opt.load_state_dict(resume_ckpt["opt"])
+        ctrl.lambda_budget = float(resume_ckpt["lambda_budget"])
+        ctrl.ema_shortfall = float(resume_ckpt.get("ema_shortfall", 0.0))
+        ctrl.initialized = bool(resume_ckpt.get("ctrl_initialized", True))
+        print(f"Resumed from {args.resume} at step {start_step} (lambda={ctrl.lambda_budget:.3f})")
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -203,10 +224,16 @@ def main() -> None:
                     "model": model.state_dict(),
                     "opt": opt.state_dict(),
                     "lambda_budget": ctrl.lambda_budget,
+                    "ema_shortfall": ctrl.ema_shortfall,
+                    "ctrl_initialized": ctrl.initialized,
                     "router_stats": model.collect_router_stats(),
                 },
                 ckpt_path,
             )
+            if args.keep_last_ckpts > 0:
+                ckpts = sorted(save_dir.glob("step_*.pt"))
+                for old in ckpts[: -args.keep_last_ckpts]:
+                    old.unlink(missing_ok=True)
             export_for_m3tis(model, save_dir / "latest_m3tis")
             (save_dir / "router_stats.json").write_text(json.dumps(model.collect_router_stats(), indent=2) + "\n")
             print(f"Saved checkpoint {ckpt_path} + M3TiS export in {save_dir / 'latest_m3tis'}")

@@ -59,10 +59,12 @@ class ArkGDNConfig:
     gdn_lora_rank: int = 32
     use_gdn_short_conv: bool = True
     conv_kernel_size: int = 4
+    # Continuous GDN (False) avoids punching non-commutative holes in the delta-rule state
+    # and eliminates the extra unmasked GDN pass in router loss; set True to ablate exclusive masking.
+    gdn_exclusive_mask: bool = False
     use_output_gate: bool = True
     use_output_norm: bool = True
-    use_branch_mass_gate: bool = True
-    init_mass_bias: float = 0.0
+    init_mass_bias: float = 1.0
     gdn_allow_neg_eigval: bool = False
 
     # Paged KV cache block size (for inference)

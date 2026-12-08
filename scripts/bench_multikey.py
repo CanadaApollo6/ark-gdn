@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Path A Bakeoff: Vectorized Multi-Key Associative Recall (MQAR / NIAH-MK).
+"""Path A Bakeoff: Leak-Free Vectorized Multi-Key Associative Recall (MQAR / NIAH-MK).
 
-Tests multi-key retrieval through long distractor haystacks across:
-  - ark_gdn     (Ark v2: GDN + packed RoPE exponential + log-mass gate + output-residual router)
+Tests true key-value binding through distractor haystacks with zero process-of-elimination
+leakage (answer tokens are never revealed in the query suffix; a fixed placeholder token
+occupies each answer slot in `input_ids`) and prints the exact no-binding Bayes floor
+(`100 / num_pairs`%) beside ID and OOD accuracy.
+
+Compares:
+  - ark_gdn     (Ark v2: GDN + packed RoPE/FoX exponential + log-mean-exp gate + residual-KL router)
   - ark_v1      (Ark v1: 1+elu scalar linear + packed FoX exponential + KL router)
   - gdn_hybrid  (1:4 GDN:Attention layer hybrid)
-  - gdn_only    (pure GDN)
+  - gdn_only    (pure GDN with width-4 causal ShortConv)
   - full_attn   (standard RoPE GQA Transformer)
-
-Reports ID recall (T=256, 16 pairs), OOD length+capacity recall (T=512, 24 pairs),
-realized KV retention on needle vs distractor tokens, Ark Table 12 interventions
-(all_recurrent vs all_kv), and real PagedArkCache VRAM vs dense KV.
 """
 from __future__ import annotations
 
@@ -26,6 +27,8 @@ from ark_gdn.config import ArkGDNConfig, MixerType
 from ark_gdn.model import ArkGDNForCausalLM
 from ark_gdn.routing import AdaptiveBudgetController
 
+TOK_QUERY = 2
+TOK_ANS_PLACEHOLDER = 3
 KEY_START = 16
 
 
@@ -41,24 +44,22 @@ def make_multikey_batch(
     *,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Generate a fully vectorized multi-key associative recall batch (zero GPU-CPU syncs).
+    """Generate a leak-free vectorized multi-key associative recall batch (zero GPU syncs).
 
-    Layout:
-      - Haystack of length `seq_len - 2 * num_queries` filled with random distractor tokens
-        from `[KEY_START + key_count + val_count, vocab_size)`, containing `num_pairs`
-        randomly scattered non-overlapping `(key_i, val_i)` pairs.
-      - Query suffix of length `2 * num_queries` with `(queried_key_m, target_val_m)`.
-
-    Returns:
-      input_ids:   [B, seq_len] long
-      labels:      [B, seq_len] long (-100 except on target value positions)
-      needle_mask: [B, seq_len] bool marking the haystack (key, val) needle tokens
+    Each pair uses a distinct key from `[KEY_START, KEY_START + key_count)` and a distinct
+    value from `[val_start, val_start + val_count)`. Query triples in the suffix have the form
+    `(TOK_QUERY, queried_key_m, TOK_ANS_PLACEHOLDER)` in `input_ids`, while `labels` puts
+    `target_val_m` at the placeholder slot. Because no target value is revealed in the query
+    suffix, earlier queries cannot rule out values for later queries: the exact no-binding
+    Bayes floor (even knowing all `num_pairs` values present in the haystack) is `1 / num_pairs`.
     """
     val_start = KEY_START + key_count
     noise_start = val_start + val_count
-    query_region = 2 * num_queries
+    query_region = 3 * num_queries
     haystack_len = seq_len - query_region
     assert haystack_len >= 2 * num_pairs, "seq_len too short for num_pairs and num_queries"
+    assert num_pairs <= key_count and num_pairs <= val_count, "num_pairs exceeds key/val vocab"
+    assert num_queries <= num_pairs, "num_queries exceeds num_pairs"
     assert noise_start < vocab_size, "vocab_size too small for key_count + val_count + distractors"
 
     input_ids = torch.randint(
@@ -67,8 +68,14 @@ def make_multikey_batch(
     labels = torch.full((batch_size, seq_len), -100, device=device, dtype=torch.long)
     needle_mask = torch.zeros((batch_size, seq_len), device=device, dtype=torch.bool)
 
-    keys = torch.rand((batch_size, key_count), device=device, generator=generator).argsort(dim=-1)[:, :num_pairs] + KEY_START
-    vals = torch.randint(val_start, val_start + val_count, (batch_size, num_pairs), device=device, generator=generator)
+    keys = (
+        torch.rand((batch_size, key_count), device=device, generator=generator).argsort(dim=-1)[:, :num_pairs]
+        + KEY_START
+    )
+    vals = (
+        torch.rand((batch_size, val_count), device=device, generator=generator).argsort(dim=-1)[:, :num_pairs]
+        + val_start
+    )
 
     num_slots = haystack_len // 2
     slots = (
@@ -87,10 +94,11 @@ def make_multikey_batch(
     q_pick = torch.rand((batch_size, num_pairs), device=device, generator=generator).argsort(dim=-1)[:, :num_queries]
     q_keys = keys.gather(1, q_pick)
     q_vals = vals.gather(1, q_pick)
-    q_pos = haystack_len + torch.arange(num_queries, device=device).unsqueeze(0) * 2
-    input_ids[b_idx, q_pos] = q_keys
-    input_ids[b_idx, q_pos + 1] = q_vals
-    labels[b_idx, q_pos + 1] = q_vals
+    q_pos = haystack_len + torch.arange(num_queries, device=device).unsqueeze(0) * 3
+    input_ids[b_idx, q_pos] = TOK_QUERY
+    input_ids[b_idx, q_pos + 1] = q_keys
+    input_ids[b_idx, q_pos + 2] = TOK_ANS_PLACEHOLDER
+    labels[b_idx, q_pos + 2] = q_vals
     return input_ids, labels, needle_mask
 
 
@@ -126,7 +134,6 @@ def evaluate_recall(
             batch_size, seq_len, num_pairs, num_queries, key_count, val_count,
             model.config.vocab_size, device, generator=g,
         )
-        # Capture per-layer keep masks on one pass to measure needle vs distractor retention
         captured_masks: list[torch.Tensor] = []
         hooks = []
         if force_routing == "learned":
@@ -154,9 +161,8 @@ def evaluate_recall(
             lin_fracs.append(out.realized_linear_fraction)
 
         if captured_masks:
-            # [L, B, T, H_kv] -> average over L and H_kv: [B, T]
             km = torch.stack(captured_masks, dim=0).float().mean(dim=(0, 3))
-            hay_len = seq_len - 2 * num_queries
+            hay_len = seq_len - 3 * num_queries
             nm = needle_mask[:, :hay_len]
             km_h = km[:, :hay_len]
             needle_kept += float(km_h[nm].sum().item())
@@ -166,6 +172,7 @@ def evaluate_recall(
 
     return {
         "acc_pct": 100.0 * correct / max(total, 1),
+        "no_binding_floor_pct": 100.0 / num_pairs,
         "kv_pct": 100.0 * (1.0 - (sum(lin_fracs) / len(lin_fracs))) if lin_fracs else 100.0,
         "needle_kv_pct": 100.0 * needle_kept / max(needle_cnt, 1.0) if needle_cnt > 0 else 100.0,
         "noise_kv_pct": 100.0 * noise_kept / max(noise_cnt, 1.0) if noise_cnt > 0 else 100.0,
@@ -289,13 +296,16 @@ def run_arm(
 
     return {
         "mixer_type": mixer_type,
+        "pos_encoding": cfg.pos_encoding,
         "params": n_params,
         "train_sec": round(elapsed, 2),
         "acc_id_pct": round(id_res["acc_pct"], 2),
+        "floor_id_pct": round(id_res["no_binding_floor_pct"], 2),
         "kv_id_pct": round(id_res["kv_pct"], 2),
         "needle_kv_pct": round(id_res["needle_kv_pct"], 2),
         "noise_kv_pct": round(id_res["noise_kv_pct"], 2),
         "acc_ood_pct": round(ood_res["acc_pct"], 2),
+        "floor_ood_pct": round(ood_res["no_binding_floor_pct"], 2),
         "kv_ood_pct": round(ood_res["kv_pct"], 2),
         "acc_all_recurrent_pct": round(acc_all_rec, 2) if acc_all_rec is not None else None,
         "acc_all_kv_pct": round(acc_all_kv, 2) if acc_all_kv is not None else None,
@@ -306,33 +316,35 @@ def run_arm(
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Path A Multi-Key Associative Recall Bakeoff")
+    p = argparse.ArgumentParser(description="Path A Leak-Free Multi-Key Associative Recall Bakeoff")
     p.add_argument("--arms", nargs="+", default=["ark_gdn", "ark_v1", "gdn_hybrid", "gdn_only", "full_attn"])
     p.add_argument("--preset", default="tiny", choices=["tiny", "150m"])
-    p.add_argument("--steps", type=int, default=900)
+    p.add_argument("--steps", type=int, default=1200)
     p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--seq-len", type=int, default=256)
-    p.add_argument("--num-pairs", type=int, default=16)
-    p.add_argument("--num-queries", type=int, default=16)
+    p.add_argument("--seq-len", type=int, default=128)
+    p.add_argument("--num-pairs", type=int, default=8)
+    p.add_argument("--num-queries", type=int, default=8)
     p.add_argument("--key-count", type=int, default=32)
     p.add_argument("--val-count", type=int, default=32)
     p.add_argument("--vocab-size", type=int, default=256)
-    p.add_argument("--eval-len", type=int, default=512)
-    p.add_argument("--eval-pairs", type=int, default=24)
+    p.add_argument("--eval-len", type=int, default=256)
+    p.add_argument("--eval-pairs", type=int, default=12)
     p.add_argument("--eval-batches", type=int, default=16)
-    p.add_argument("--kv-budget", type=float, default=0.15)
+    p.add_argument("--kv-budget", type=float, default=0.18)
     p.add_argument("--pos-encoding", default="rope", choices=["rope", "fox", "nope"])
     p.add_argument("--aux-queries", type=int, default=16)
     p.add_argument("--router-loss-mode", default="gdn_residual_kl", choices=["gdn_residual_kl", "actual_gdn_kl"])
-    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--lr", type=float, default=1.5e-3)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--out-json", type=str, default=None)
     args = p.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    id_floor = 100.0 / args.num_pairs
+    ood_floor = 100.0 / args.eval_pairs
     print(
-        f"Device: {device} | train T={args.seq_len} ({args.num_pairs} pairs, B={args.batch_size}) | "
-        f"OOD T={args.eval_len} ({args.eval_pairs} pairs) | kv_budget={args.kv_budget:.0%}"
+        f"Device: {device} | train T={args.seq_len} ({args.num_pairs} pairs, floor={id_floor:.1f}%, B={args.batch_size}) | "
+        f"OOD T={args.eval_len} ({args.eval_pairs} pairs, floor={ood_floor:.1f}%) | kv_budget={args.kv_budget:.0%} | pos={args.pos_encoding}"
     )
 
     results = []
@@ -340,23 +352,23 @@ def main() -> None:
         print(f"\n=== Running {arm} ===")
         results.append(run_arm(arm, args, device))
 
-    print("\n" + "=" * 124)
+    print("\n" + "=" * 134)
     print(
-        f"{'Model':11s} | {'Params':>7s} | {'ID Acc':>7s} | {'OOD Acc':>7s} | {'KV Kept':>7s} | "
-        f"{'NeedleKV':>8s} | {'NoiseKV':>7s} | {'All-Rec':>7s} | {'All-KV':>7s} | {'vs Dense':>8s} | {'Time':>6s}"
+        f"{'Model':11s} | {'Pos':4s} | {'Params':>7s} | {'ID Acc':>7s} (flr) | {'OOD Acc':>7s} (flr) | {'KV Kept':>7s} | "
+        f"{'NeedleKV':>8s} | {'NoiseKV':>7s} | {'All-Rec':>7s} | {'All-KV':>7s} | {'Time':>6s}"
     )
-    print("-" * 124)
+    print("-" * 134)
     for r in results:
         rec = f"{r['acc_all_recurrent_pct']:6.1f}%" if r["acc_all_recurrent_pct"] is not None else "    n/a"
         akv = f"{r['acc_all_kv_pct']:6.1f}%" if r["acc_all_kv_pct"] is not None else "    n/a"
         nkv = f"{r['needle_kv_pct']:7.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "     n/a"
         dkv = f"{r['noise_kv_pct']:6.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "    n/a"
         print(
-            f"{r['mixer_type']:11s} | {r['params']/1e6:6.2f}M | {r['acc_id_pct']:6.1f}% | {r['acc_ood_pct']:6.1f}% | "
-            f"{r['kv_id_pct']:6.1f}% | {nkv} | {dkv} | {rec} | {akv} | "
-            f"{r['cache_ratio_vs_dense']:7.2f}x | {r['train_sec']:5.1f}s"
+            f"{r['mixer_type']:11s} | {r['pos_encoding']:4s} | {r['params']/1e6:6.2f}M | "
+            f"{r['acc_id_pct']:6.1f}% ({r['floor_id_pct']:4.1f}) | {r['acc_ood_pct']:6.1f}% ({r['floor_ood_pct']:4.1f}) | "
+            f"{r['kv_id_pct']:6.1f}% | {nkv} | {dkv} | {rec} | {akv} | {r['train_sec']:5.1f}s"
         )
-    print("=" * 124)
+    print("=" * 134)
 
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

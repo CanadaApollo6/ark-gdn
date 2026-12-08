@@ -111,13 +111,15 @@ def main() -> None:
     eval_set = [next(stream) for _ in range(args.eval_batches)]
 
     # Verify step-0 RoPE exactness under force_routing="all_kv"
-    with torch.no_grad():
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
         sample = eval_set[0].to(device)
         t_logits = teacher(sample).logits.float()
         s_logits = student(sample, force_routing="all_kv").logits.float()
         step0_diff = float((t_logits - s_logits).abs().max().item())
+    step0_limit = 5e-2 if dtype == torch.bfloat16 else 1e-4
     teacher_ppl = eval_ppl(teacher, eval_set, device, dtype)
-    print(f"Step-0 all_kv max logit diff vs teacher: {step0_diff:.6f} | teacher PPL: {teacher_ppl:.3f}")
+    print(f"Step-0 all_kv max logit diff vs teacher: {step0_diff:.6f} (limit {step0_limit}) | teacher PPL: {teacher_ppl:.3f}")
+    assert step0_diff < step0_limit, f"Step-0 RoPE parity failed: diff={step0_diff} >= {step0_limit}"
 
     m1 = stage1_gdn_transfer(student, stream, max_steps=args.stage1_steps, amp_dtype=dtype)
     print(f"[Stage 1] steps={m1.steps} loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}")
@@ -131,7 +133,13 @@ def main() -> None:
     )
     print(f"[Stage 3] steps={m3.steps} loss {m3.start_loss:.4f} -> {m3.end_loss:.4f} | kv={100*m3.realized_kv_fraction:.1f}%")
 
+    # Export immediately after stage 3 so distilled weights are safe even if a late eval fails.
+    out_path = export_for_m3tis(student, args.out_dir)
+    print(f"Exported M3TiS checkpoint to {out_path}")
+
+    student.reset_router_stats()
     student_ppl = eval_ppl(student, eval_set, device, dtype, force_routing="learned")
+    learned_router_stats = student.collect_router_stats()
     student_rec_ppl = eval_ppl(student, eval_set, device, dtype, force_routing="all_recurrent")
 
     # Measure PagedArkCache real memory on eval batch
@@ -140,7 +148,6 @@ def main() -> None:
         student(eval_set[0][:1].to(device), cache=cache)
     mstats = cache.memory_stats()
 
-    out_path = export_for_m3tis(student, args.out_dir)
     report = {
         "teacher_model": args.model,
         "step0_all_kv_max_diff": step0_diff,
@@ -151,7 +158,7 @@ def main() -> None:
         "stage2": m2.__dict__,
         "stage3": m3.__dict__,
         "paged_cache_stats": mstats,
-        "router_stats": student.collect_router_stats(),
+        "router_stats": learned_router_stats,
     }
     (out_path / "distill_report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"\nTeacher PPL: {teacher_ppl:.3f} | Ark-GDN PPL: {student_ppl:.3f} | All-Rec PPL: {student_rec_ppl:.3f}")
@@ -159,7 +166,6 @@ def main() -> None:
         f"PagedArkCache: {mstats['total_allocated_mib']:.2f} MiB vs dense {mstats['dense_kv_mib']:.2f} MiB "
         f"({mstats['compression_vs_dense']:.2f}x, retained={100*mstats['retained_fraction']:.1f}%)"
     )
-    print(f"Exported M3TiS checkpoint to {out_path}")
 
 
 if __name__ == "__main__":

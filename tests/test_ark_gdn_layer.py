@@ -106,3 +106,50 @@ def test_gradient_isolation_between_router_and_backbone(router_loss_mode: str) -
         assert block.mixer.router_proj.weight.grad.abs().max().item() > 0.0
         qg = block.mixer.q_proj.weight.grad
         assert qg is None or qg.abs().max().item() == 0.0
+
+
+@pytest.mark.parametrize("mixer_type", ["ark_gdn", "ark_v1"])
+def test_multichunk_150tok_prefill_decode_parity_and_guards(mixer_type: str) -> None:
+    """Cross the 64-token Ark v1 chunk boundary (150+10) in FP32 and verify S6/S7/S8/S9 fixes."""
+    torch.manual_seed(21)
+    cfg = ArkGDNConfig.preset(
+        "tiny",
+        num_hidden_layers=2,
+        mixer_type=mixer_type,  # type: ignore[arg-type]
+        max_position_embeddings=64,  # force RoPE rebuild past max_position_embeddings (S7)
+        target_kv_budget=0.25,
+        gdn_allow_neg_eigval=True,   # exercises S8 on CUDA BF16 below
+    )
+    model = ArkGDNForCausalLM(cfg).to(device=DEVICE, dtype=torch.float32).eval()
+    B, T_p, T_d = 1, 150, 10
+    ids = torch.randint(0, cfg.vocab_size, (B, T_p + T_d), device=DEVICE)
+
+    with torch.no_grad():
+        full_logits = model(ids).logits
+        cache = model.create_cache(B, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        outs = [model(ids[:, :T_p], cache=cache).logits]
+        for s in range(T_d):
+            outs.append(model(ids[:, T_p + s : T_p + s + 1], cache=cache).logits)
+        cached_logits = torch.cat(outs, dim=1)
+    assert (full_logits - cached_logits).abs().max().item() < 1e-4
+
+    # S6: multi-token forward on non-empty cache must raise ValueError
+    with pytest.raises(ValueError, match="multi-token prefill"):
+        model(ids[:, :4], cache=cache)
+
+    # S9: forced routing passes must not pollute router_stats
+    model.reset_router_stats()
+    with torch.no_grad():
+        model(ids[:, :16], force_routing="all_kv")
+    assert int(model.layers[0].mixer.router_stats.total_tokens.item()) == 0
+
+    # S7 & S8: BF16 model RoPE rebuild + allow_neg_eigval=True on CUDA must run cleanly and accurately
+    if DEVICE.type == "cuda":
+        m_bf16 = ArkGDNForCausalLM(cfg).to(device=DEVICE, dtype=torch.bfloat16).eval()
+        with torch.no_grad():
+            if m_bf16.rotary is not None:
+                cos_bf16, _ = m_bf16.rotary(160, offset=0, device=DEVICE)
+                cos_ref, _ = model.rotary(160, offset=0, device=DEVICE)
+                assert (cos_bf16 - cos_ref).abs().max().item() < 1e-5
+            out_bf16 = m_bf16(ids[:, :80])
+            assert torch.isfinite(out_bf16.logits).all()

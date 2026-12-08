@@ -92,6 +92,8 @@ def gdn_prefill(
     G = H_q // H_kv
 
     beta_eff = beta if keep_mask is None else beta * (~keep_mask).to(beta.dtype)
+    if allow_neg_eigval:
+        beta_eff = beta_eff * 2.0
 
     if HAS_FLA_GDN and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
         k_rep = k.repeat_interleave(G, dim=2)
@@ -108,12 +110,11 @@ def gdn_prefill(
             initial_state=s0,
             output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
-            allow_neg_eigval=allow_neg_eigval,
         )
         final_kv = final_all.view(B, H_kv, G, D, D)[:, :, 0].contiguous() if output_final_state else None
         return o, final_kv
 
-    o, state = _gdn_ref(q, k, v, g, beta_eff, initial_state=initial_state, allow_neg_eigval=allow_neg_eigval)
+    o, state = _gdn_ref(q, k, v, g, beta_eff, initial_state=initial_state, allow_neg_eigval=False)
     return o, (state if output_final_state else None)
 
 
@@ -146,6 +147,8 @@ def gdn_decode_step(
     H_kv = k.shape[2]
     G = H_q // H_kv
     beta_eff = beta if keep_mask is None else beta * (~keep_mask).to(beta.dtype)
+    if allow_neg_eigval:
+        beta_eff = beta_eff * 2.0
 
     if HAS_FLA_GDN and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
         # Update only H_kv states once (using k as dummy query to avoid repeating state G times)
@@ -158,13 +161,12 @@ def gdn_decode_step(
             initial_state=state,
             output_final_state=True,
             use_qk_l2norm_in_kernel=True,
-            allow_neg_eigval=allow_neg_eigval,
         )
         q_norm = F.normalize(q[:, 0].float(), p=2, dim=-1) * (D ** -0.5)
         o = torch.einsum("bhgd,bhdk->bhgk", q_norm.view(B, H_kv, G, D), new_state.float())
         return o.reshape(B, 1, H_q, D).to(q.dtype), new_state
 
-    return _gdn_ref(q, k, v, g, beta_eff, initial_state=state, allow_neg_eigval=allow_neg_eigval)
+    return _gdn_ref(q, k, v, g, beta_eff, initial_state=state, allow_neg_eigval=False)
 
 
 # ---------------------------------------------------------------------------

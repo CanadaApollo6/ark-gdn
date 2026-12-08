@@ -96,8 +96,10 @@ class RotaryEmbedding(nn.Module):
         self._build_cache(max_position_embeddings, device=inv_freq.device)
 
     def _build_cache(self, seq_len: int, device: torch.device) -> None:
+        # Always recompute inv_freq in FP32 so .to(bfloat16) never degrades long-context RoPE frequencies.
+        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim))
         t = torch.arange(seq_len, device=device, dtype=torch.float32)
-        freqs = torch.outer(t, self.inv_freq.to(device))
+        freqs = torch.outer(t, inv_freq)
         emb = torch.cat([freqs, freqs], dim=-1)
         self._cos = emb.cos()
         self._sin = emb.sin()
@@ -281,9 +283,15 @@ class ArkGDNLayer(nn.Module):
             if self.mixer_type in ("ark_gdn", "gdn_only"):
                 self.b_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=True)
                 self.gdn_branch_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+                self.exp_branch_norm = (
+                    RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+                    if (self.mixer_type == "ark_gdn" and self.use_output_norm)
+                    else None
+                )
             else:
                 self.b_proj = None
                 self.gdn_branch_norm = None
+                self.exp_branch_norm = None
 
         if self.has_router:
             self.router_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=config.router_bias)
@@ -382,6 +390,10 @@ class ArkGDNLayer(nn.Module):
     ) -> LayerOutput | tuple[LayerOutput, torch.Tensor]:
         B, T, _ = x.shape
         offset = cache.seq_len if cache is not None else 0
+        if cache is not None and offset > 0 and T != 1:
+            raise ValueError(
+                f"multi-token prefill on a non-empty cache is unsupported (offset={offset}, T={T})"
+            )
         is_decode = cache is not None and T == 1 and offset > 0
 
         q_raw = self.q_proj(x)
@@ -459,7 +471,7 @@ class ArkGDNLayer(nn.Module):
         elif force_routing == "all_recurrent":
             keep_mask = torch.zeros_like(keep_mask)
 
-        if self.router_stats is not None:
+        if self.router_stats is not None and force_routing == "learned":
             self.router_stats.update(router_scores, keep_mask)
 
         q_r, k_r, v_r = self._project_rec_qkv(x, q_raw, k_raw, v_raw, cache=cache, is_decode=is_decode)
@@ -531,18 +543,19 @@ class ArkGDNLayer(nn.Module):
                 )
         else:
             beta = torch.sigmoid(self.b_proj(x))
+            gdn_mask = keep_mask if self.config.gdn_exclusive_mask else None
             if cache is not None and is_decode:
                 st = cache.recurrent_states[self.layer_idx]
                 assert isinstance(st, torch.Tensor)
                 o_gdn, new_st = gdn_decode_step(
-                    q_r, k_r, v_r, log_f, beta, keep_mask=keep_mask, state=st,
+                    q_r, k_r, v_r, log_f, beta, keep_mask=gdn_mask, state=st,
                     allow_neg_eigval=self.config.gdn_allow_neg_eigval,
                 )
                 cache.recurrent_states[self.layer_idx] = new_st
             else:
                 init_st = cache.recurrent_states[self.layer_idx] if cache is not None else None
                 o_gdn, new_st = gdn_prefill(
-                    q_r, k_r, v_r, log_f, beta, keep_mask=keep_mask, initial_state=init_st,
+                    q_r, k_r, v_r, log_f, beta, keep_mask=gdn_mask, initial_state=init_st,
                     output_final_state=(cache is not None),
                     allow_neg_eigval=self.config.gdn_allow_neg_eigval,
                 )
@@ -551,15 +564,16 @@ class ArkGDNLayer(nn.Module):
 
             o_gdn_norm = self.gdn_branch_norm(o_gdn)
             o_gdn_bh = o_gdn_norm.transpose(1, 2)
+            o_exp_merged = self.exp_branch_norm(o_exp_bh) if self.exp_branch_norm is not None else o_exp_bh
             s_gdn = self.mass_proj(x).transpose(1, 2).float()
             mass_scale = F.softplus(self.raw_mass_scale)
 
             o_bh = _merge_exp_and_gdn(
-                o_exp_bh, lse_exp, retained_count, o_gdn_bh, s_gdn, mass_scale, force_routing=force_routing
+                o_exp_merged, lse_exp, retained_count, o_gdn_bh, s_gdn, mass_scale, force_routing=force_routing
             )
 
             if return_aux and query_idx is not None:
-                if self.config.router_loss_mode == "gdn_residual_kl":
+                if self.config.router_loss_mode == "gdn_residual_kl" and self.config.gdn_exclusive_mask:
                     with torch.no_grad():
                         o_gdn_full, _ = gdn_prefill(
                             q_r.detach(), k_r.detach(), v_r.detach(), log_f.detach(), beta.detach(),
@@ -575,6 +589,7 @@ class ArkGDNLayer(nn.Module):
                     q_exp_bh, k_exp.transpose(1, 2), v.transpose(1, 2),
                     o_gdn_ref, router_scores, query_idx,
                     log_f_cum=lf_bh,
+                    teacher_norm=self.exp_branch_norm,
                     detach_backbone=self.config.detach_router_inputs,
                 )
 

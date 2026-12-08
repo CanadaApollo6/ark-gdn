@@ -16,9 +16,27 @@ from ark_gdn.routing import AdaptiveBudgetController
 
 def _copy_linear(dst: nn.Linear, src: nn.Linear) -> None:
     with torch.no_grad():
-        dst.weight.copy_(src.weight)
+        dst.weight.copy_(src.weight.to(dtype=dst.weight.dtype))
         if dst.bias is not None and src.bias is not None:
-            dst.bias.copy_(src.bias)
+            dst.bias.copy_(src.bias.to(dtype=dst.bias.dtype))
+
+
+def _check_supported_rope(hc) -> float:
+    """Validate that the HF model uses standard unscaled RoPE and return rope_theta."""
+    rope_scaling = getattr(hc, "rope_scaling", None)
+    rope_params = getattr(hc, "rope_parameters", None)
+    for cfg_obj in (rope_scaling, rope_params):
+        if isinstance(cfg_obj, dict):
+            rtype = cfg_obj.get("rope_type") or cfg_obj.get("type")
+            if rtype not in (None, "default"):
+                raise ValueError(
+                    f"unsupported HF rope_type={rtype!r} (only standard unscaled RoPE is supported; "
+                    f"Llama 3.1/3.2 or YaRN scaled RoPE requires matching frequency scaling)"
+                )
+    rope_theta = getattr(hc, "rope_theta", None)
+    if rope_theta is None and isinstance(rope_params, dict):
+        rope_theta = rope_params.get("rope_theta")
+    return float(10_000.0 if rope_theta is None else rope_theta)
 
 
 def convert_hf_causal_lm(
@@ -33,8 +51,9 @@ def convert_hf_causal_lm(
     """Convert a pretrained HF Llama / Qwen2 / Qwen3 CausalLM into an ArkGDNForCausalLM.
 
     Preserves pretrained RoPE Q/K/V/O weights, QK-RMSNorm (if present, e.g. Qwen3),
-    RMSNorms, SwiGLU MLPs, embeddings, and lm_head verbatim. Setting
-    `force_routing="all_kv"` reproduces the teacher model's exact forward pass at step 0.
+    RMSNorms, SwiGLU MLPs, embeddings, and lm_head verbatim. Master weights are kept
+    in FP32 so AdamW updates are never quantized out under BF16 mixed precision.
+    Setting `force_routing="all_kv"` reproduces the teacher model's exact forward pass at step 0.
     """
     hc = hf_model.config
     inner = hf_model.model
@@ -43,10 +62,7 @@ def convert_hf_causal_lm(
     has_qk_norm = hasattr(first_attn, "q_norm") and first_attn.q_norm is not None
 
     head_dim = getattr(hc, "head_dim", None) or (hc.hidden_size // hc.num_attention_heads)
-    rope_theta = getattr(hc, "rope_theta", None)
-    if rope_theta is None:
-        rope_params = getattr(hc, "rope_parameters", None) or {}
-        rope_theta = float(rope_params.get("rope_theta", 10_000.0))
+    rope_theta = _check_supported_rope(hc)
 
     cfg = ArkGDNConfig(
         vocab_size=int(hc.vocab_size),
@@ -74,17 +90,18 @@ def convert_hf_causal_lm(
     )
 
     ref_param = next(hf_model.parameters())
-    student = ArkGDNForCausalLM(cfg).to(device=ref_param.device, dtype=ref_param.dtype)
+    # Keep FP32 master weights on the teacher's device; training stages run under BF16 autocast.
+    student = ArkGDNForCausalLM(cfg).to(device=ref_param.device, dtype=torch.float32)
 
     with torch.no_grad():
-        student.embed_tokens.weight.copy_(inner.embed_tokens.weight)
-        student.norm.weight.copy_(inner.norm.weight)
+        student.embed_tokens.weight.copy_(inner.embed_tokens.weight.float())
+        student.norm.weight.copy_(inner.norm.weight.float())
         if not cfg.tie_word_embeddings:
-            student.lm_head.weight.copy_(hf_model.lm_head.weight)
+            student.lm_head.weight.copy_(hf_model.lm_head.weight.float())
 
         for dst_block, src_layer in zip(student.layers, inner.layers):
-            dst_block.attn_norm.weight.copy_(src_layer.input_layernorm.weight)
-            dst_block.mlp_norm.weight.copy_(src_layer.post_attention_layernorm.weight)
+            dst_block.attn_norm.weight.copy_(src_layer.input_layernorm.weight.float())
+            dst_block.mlp_norm.weight.copy_(src_layer.post_attention_layernorm.weight.float())
             _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
             _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
             _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
@@ -97,11 +114,11 @@ def convert_hf_causal_lm(
             _copy_linear(dst_mix.o_proj, src_attn.o_proj)
 
             if has_qk_norm and dst_mix.q_norm is not None and dst_mix.k_norm is not None:
-                dst_mix.q_norm.weight.copy_(src_attn.q_norm.weight)
-                dst_mix.k_norm.weight.copy_(src_attn.k_norm.weight)
+                dst_mix.q_norm.weight.copy_(src_attn.q_norm.weight.float())
+                dst_mix.k_norm.weight.copy_(src_attn.k_norm.weight.float())
                 if dst_mix.q_norm_rec is not None and dst_mix.k_norm_rec is not None:
-                    dst_mix.q_norm_rec.weight.copy_(src_attn.q_norm.weight)
-                    dst_mix.k_norm_rec.weight.copy_(src_attn.k_norm.weight)
+                    dst_mix.q_norm_rec.weight.copy_(src_attn.q_norm.weight.float())
+                    dst_mix.k_norm_rec.weight.copy_(src_attn.k_norm.weight.float())
 
     return student
 

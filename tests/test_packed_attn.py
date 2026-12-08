@@ -97,3 +97,33 @@ def test_triton_packed_empty_pack_is_finite() -> None:
     assert (q.grad == 0).all()
     assert k.grad is None or (k.grad == 0).all()
     assert v.grad is None or (v.grad == 0).all()
+
+
+@CUDA_REQUIRED
+def test_triton_packed_multi_k_tile_interior_fast_path() -> None:
+    """Exercise multi-K-tile loops (>600 retained keys) and interior unmasked tiles."""
+    torch.manual_seed(99)
+    B, T, H_q, H_kv, D = 1, 700, 4, 2, 64
+    device = torch.device("cuda")
+    q_ref = torch.randn((B, H_q, T, D), device=device, dtype=torch.float32, requires_grad=True)
+    k_ref = torch.randn((B, T, H_kv, D), device=device, dtype=torch.float32, requires_grad=True)
+    v_ref = torch.randn((B, T, H_kv, D), device=device, dtype=torch.float32, requires_grad=True)
+    keep = torch.rand((B, T, H_kv), device=device) < 0.90  # ~630 retained keys -> 10 K tiles
+    assert int(keep.sum(dim=1).min().item()) >= 600
+
+    p_ref = pack_retained_kv(k_ref, v_ref, keep)
+    o_ref, lse_ref = packed_causal_attention_ref(q_ref, p_ref.k_pack, p_ref.v_pack, p_ref.frontier)
+
+    q_tri = q_ref.detach().clone().requires_grad_(True)
+    k_tri = k_ref.detach().clone().requires_grad_(True)
+    v_tri = v_ref.detach().clone().requires_grad_(True)
+    p_tri = pack_retained_kv(k_tri, v_tri, keep)
+    o_tri, lse_tri = packed_causal_attention(q_tri, p_tri.k_pack, p_tri.v_pack, p_tri.frontier, use_triton=True)
+
+    assert torch.allclose(o_tri, o_ref, atol=2e-3, rtol=2e-3)
+    assert torch.allclose(lse_tri[torch.isfinite(lse_ref)], lse_ref[torch.isfinite(lse_ref)], atol=2e-3, rtol=2e-3)
+    (o_ref.pow(2).sum() + lse_ref[torch.isfinite(lse_ref)].sum()).backward()
+    (o_tri.pow(2).sum() + lse_tri[torch.isfinite(lse_tri)].sum()).backward()
+    assert torch.allclose(q_tri.grad, q_ref.grad, atol=5e-3, rtol=5e-3)
+    assert torch.allclose(k_tri.grad, k_ref.grad, atol=5e-3, rtol=5e-3)
+    assert torch.allclose(v_tri.grad, v_ref.grad, atol=5e-3, rtol=5e-3)

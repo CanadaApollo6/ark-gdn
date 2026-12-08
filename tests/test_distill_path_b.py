@@ -80,3 +80,53 @@ def test_path_b_qwen3_conversion_exactness_and_3stage_distill(tmp_path) -> None:
         a = student(sample).logits
         b = reloaded(sample).logits
     assert torch.allclose(a, b, atol=1e-5, rtol=1e-5)
+
+
+def test_path_b_rejects_scaled_rope_and_keeps_fp32_master_weights_from_bf16_teacher() -> None:
+    """S1 & S3: BF16 teacher yields FP32 master weights that update under AMP; scaled RoPE is rejected."""
+    scaled_cfg = transformers.LlamaConfig(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        rope_scaling={"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192},
+    )
+    scaled_teacher = transformers.LlamaForCausalLM(scaled_cfg)
+    with pytest.raises(ValueError, match="unsupported HF rope_type"):
+        convert_hf_causal_lm(scaled_teacher)
+
+    if DEVICE.type != "cuda":
+        return
+
+    torch.manual_seed(5)
+    hf_cfg = transformers.Qwen3Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=512,
+        rope_theta=10_000.0,
+        tie_word_embeddings=True,
+    )
+    bf16_teacher = transformers.Qwen3ForCausalLM(hf_cfg).to(device=DEVICE, dtype=torch.bfloat16).eval()
+    student = convert_hf_causal_lm(bf16_teacher, target_kv_budget=0.15, gdn_lora_rank=16)
+    assert next(student.parameters()).dtype == torch.float32
+
+    before_norm = student.layers[0].attn_norm.weight.detach().clone()
+    before_qnorm = student.layers[0].mixer.q_norm.weight.detach().clone()
+    before_alog = student.layers[0].mixer.A_log.detach().clone()
+
+    def batches(n: int):
+        g = torch.Generator(device=DEVICE).manual_seed(7)
+        for _ in range(n):
+            yield torch.randint(0, 256, (2, 32), device=DEVICE, generator=g)
+
+    stage3_e2e_recovery(student, batches(10), teacher=bf16_teacher, lr=2e-4, max_steps=10, amp_dtype=torch.bfloat16)
+    assert (student.layers[0].attn_norm.weight - before_norm).abs().max().item() > 0.0
+    assert (student.layers[0].mixer.q_norm.weight - before_qnorm).abs().max().item() > 0.0
+    assert (student.layers[0].mixer.A_log - before_alog).abs().max().item() > 0.0
