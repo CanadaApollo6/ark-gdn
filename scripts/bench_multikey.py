@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Path A Bakeoff: Vectorized Multi-Key Associative Recall (MQAR / NIAH-MK).
+
+Tests multi-key retrieval through long distractor haystacks across:
+  - ark_gdn     (Ark v2: GDN + packed RoPE exponential + log-mass gate + output-residual router)
+  - ark_v1      (Ark v1: 1+elu scalar linear + packed FoX exponential + KL router)
+  - gdn_hybrid  (1:4 GDN:Attention layer hybrid)
+  - gdn_only    (pure GDN)
+  - full_attn   (standard RoPE GQA Transformer)
+
+Reports ID recall (T=256, 16 pairs), OOD length+capacity recall (T=512, 24 pairs),
+realized KV retention on needle vs distractor tokens, Ark Table 12 interventions
+(all_recurrent vs all_kv), and real PagedArkCache VRAM vs dense KV.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import torch
+
+from ark_gdn.config import ArkGDNConfig, MixerType
+from ark_gdn.model import ArkGDNForCausalLM
+from ark_gdn.routing import AdaptiveBudgetController
+
+KEY_START = 16
+
+
+def make_multikey_batch(
+    batch_size: int,
+    seq_len: int,
+    num_pairs: int,
+    num_queries: int,
+    key_count: int,
+    val_count: int,
+    vocab_size: int,
+    device: torch.device,
+    *,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate a fully vectorized multi-key associative recall batch (zero GPU-CPU syncs).
+
+    Layout:
+      - Haystack of length `seq_len - 2 * num_queries` filled with random distractor tokens
+        from `[KEY_START + key_count + val_count, vocab_size)`, containing `num_pairs`
+        randomly scattered non-overlapping `(key_i, val_i)` pairs.
+      - Query suffix of length `2 * num_queries` with `(queried_key_m, target_val_m)`.
+
+    Returns:
+      input_ids:   [B, seq_len] long
+      labels:      [B, seq_len] long (-100 except on target value positions)
+      needle_mask: [B, seq_len] bool marking the haystack (key, val) needle tokens
+    """
+    val_start = KEY_START + key_count
+    noise_start = val_start + val_count
+    query_region = 2 * num_queries
+    haystack_len = seq_len - query_region
+    assert haystack_len >= 2 * num_pairs, "seq_len too short for num_pairs and num_queries"
+    assert noise_start < vocab_size, "vocab_size too small for key_count + val_count + distractors"
+
+    input_ids = torch.randint(
+        noise_start, vocab_size, (batch_size, seq_len), device=device, generator=generator
+    )
+    labels = torch.full((batch_size, seq_len), -100, device=device, dtype=torch.long)
+    needle_mask = torch.zeros((batch_size, seq_len), device=device, dtype=torch.bool)
+
+    keys = torch.rand((batch_size, key_count), device=device, generator=generator).argsort(dim=-1)[:, :num_pairs] + KEY_START
+    vals = torch.randint(val_start, val_start + val_count, (batch_size, num_pairs), device=device, generator=generator)
+
+    num_slots = haystack_len // 2
+    slots = (
+        torch.rand((batch_size, num_slots), device=device, generator=generator)
+        .argsort(dim=-1)[:, :num_pairs]
+        .sort(dim=-1)
+        .values
+        * 2
+    )
+    b_idx = torch.arange(batch_size, device=device).unsqueeze(1)
+    input_ids[b_idx, slots] = keys
+    input_ids[b_idx, slots + 1] = vals
+    needle_mask[b_idx, slots] = True
+    needle_mask[b_idx, slots + 1] = True
+
+    q_pick = torch.rand((batch_size, num_pairs), device=device, generator=generator).argsort(dim=-1)[:, :num_queries]
+    q_keys = keys.gather(1, q_pick)
+    q_vals = vals.gather(1, q_pick)
+    q_pos = haystack_len + torch.arange(num_queries, device=device).unsqueeze(0) * 2
+    input_ids[b_idx, q_pos] = q_keys
+    input_ids[b_idx, q_pos + 1] = q_vals
+    labels[b_idx, q_pos + 1] = q_vals
+    return input_ids, labels, needle_mask
+
+
+@torch.no_grad()
+def evaluate_recall(
+    model: ArkGDNForCausalLM,
+    *,
+    num_batches: int,
+    batch_size: int,
+    seq_len: int,
+    num_pairs: int,
+    num_queries: int,
+    key_count: int,
+    val_count: int,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    force_routing: str = "learned",
+    seed: int = 1234,
+) -> dict[str, float]:
+    model.eval()
+    g = torch.Generator(device=device).manual_seed(seed)
+    correct = 0
+    total = 0
+    lin_fracs = []
+    needle_kept = 0.0
+    needle_cnt = 0.0
+    noise_kept = 0.0
+    noise_cnt = 0.0
+    use_amp = device.type == "cuda"
+
+    for _ in range(num_batches):
+        ids, labels, needle_mask = make_multikey_batch(
+            batch_size, seq_len, num_pairs, num_queries, key_count, val_count,
+            model.config.vocab_size, device, generator=g,
+        )
+        # Capture per-layer keep masks on one pass to measure needle vs distractor retention
+        captured_masks: list[torch.Tensor] = []
+        hooks = []
+        if force_routing == "learned":
+            def _make_hook(buf):
+                def _hook(_mod, _inp, out):
+                    if hasattr(out, "keep_mask") and out.keep_mask is not None:
+                        buf.append(out.keep_mask.detach())
+                return _hook
+            for blk in model.layers:
+                if blk.mixer.has_router:
+                    hooks.append(blk.mixer.register_forward_hook(_make_hook(captured_masks)))
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            out = model(ids, force_routing=force_routing)  # type: ignore[arg-type]
+
+        for h in hooks:
+            h.remove()
+
+        preds = out.logits[:, :-1, :].argmax(dim=-1)
+        tgt = labels[:, 1:]
+        mask = tgt != -100
+        correct += int((preds[mask] == tgt[mask]).sum().item())
+        total += int(mask.sum().item())
+        if out.realized_linear_fraction is not None:
+            lin_fracs.append(out.realized_linear_fraction)
+
+        if captured_masks:
+            # [L, B, T, H_kv] -> average over L and H_kv: [B, T]
+            km = torch.stack(captured_masks, dim=0).float().mean(dim=(0, 3))
+            hay_len = seq_len - 2 * num_queries
+            nm = needle_mask[:, :hay_len]
+            km_h = km[:, :hay_len]
+            needle_kept += float(km_h[nm].sum().item())
+            needle_cnt += float(nm.sum().item())
+            noise_kept += float(km_h[~nm].sum().item())
+            noise_cnt += float((~nm).sum().item())
+
+    return {
+        "acc_pct": 100.0 * correct / max(total, 1),
+        "kv_pct": 100.0 * (1.0 - (sum(lin_fracs) / len(lin_fracs))) if lin_fracs else 100.0,
+        "needle_kv_pct": 100.0 * needle_kept / max(needle_cnt, 1.0) if needle_cnt > 0 else 100.0,
+        "noise_kv_pct": 100.0 * noise_kept / max(noise_cnt, 1.0) if noise_cnt > 0 else 100.0,
+    }
+
+
+def run_arm(
+    mixer_type: MixerType,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> dict:
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
+
+    cfg = ArkGDNConfig.preset(
+        args.preset,
+        vocab_size=args.vocab_size,
+        mixer_type=mixer_type,
+        pos_encoding=args.pos_encoding,
+        target_kv_budget=args.kv_budget,
+        router_loss_mode=args.router_loss_mode,
+        num_aux_queries=args.aux_queries,
+        max_position_embeddings=max(args.eval_len, args.seq_len) + 64,
+    )
+    model = ArkGDNForCausalLM(cfg).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    opt = torch.optim.AdamW(model.param_groups(weight_decay=0.01), lr=args.lr)
+    ctrl = AdaptiveBudgetController(
+        target_linear_fraction=cfg.target_linear_fraction,
+        lambda_budget=cfg.budget_lambda_init,
+        lr=cfg.budget_lambda_lr,
+        lambda_max=cfg.budget_lambda_max,
+    )
+
+    amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    use_amp = device.type == "cuda"
+    t0 = time.perf_counter()
+
+    model.train()
+    for step in range(1, args.steps + 1):
+        warm = max(args.steps // 10, 1)
+        if step <= warm:
+            lr_mult = step / warm
+        else:
+            prog = (step - warm) / max(args.steps - warm, 1)
+            lr_mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        for pg in opt.param_groups:
+            pg["lr"] = args.lr * lr_mult
+
+        ids, labels, _ = make_multikey_batch(
+            args.batch_size, args.seq_len, args.num_pairs, args.num_queries,
+            args.key_count, args.val_count, cfg.vocab_size, device,
+        )
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            out = model(
+                ids,
+                labels=labels,
+                lambda_budget=ctrl.lambda_budget,
+                compute_aux=True,
+            )
+            assert out.total_loss is not None
+            loss = out.total_loss
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        if out.realized_linear_fraction is not None:
+            ctrl.step(out.realized_linear_fraction)
+
+        if step % max(args.steps // 5, 1) == 0 or step == args.steps:
+            kv_str = (
+                f"kv={100.0 * (1.0 - out.realized_linear_fraction):5.1f}%"
+                if out.realized_linear_fraction is not None
+                else "kv=  n/a"
+            )
+            lm_v = float(out.lm_loss.item()) if out.lm_loss is not None else 0.0
+            aux_v = float(out.approx_loss.item()) if out.approx_loss is not None else 0.0
+            print(f"  [{mixer_type:10s}] step {step:4d}/{args.steps} | lm={lm_v:.4f} aux={aux_v:.4f} {kv_str} lam={ctrl.lambda_budget:.2f}")
+
+    elapsed = time.perf_counter() - t0
+
+    id_res = evaluate_recall(
+        model, num_batches=args.eval_batches, batch_size=args.batch_size,
+        seq_len=args.seq_len, num_pairs=args.num_pairs, num_queries=args.num_queries,
+        key_count=args.key_count, val_count=args.val_count, device=device, amp_dtype=amp_dtype,
+    )
+    ood_res = evaluate_recall(
+        model, num_batches=args.eval_batches, batch_size=args.batch_size,
+        seq_len=args.eval_len, num_pairs=args.eval_pairs, num_queries=args.num_queries,
+        key_count=args.key_count, val_count=args.val_count, device=device, amp_dtype=amp_dtype,
+    )
+
+    model.eval()
+    g_mem = torch.Generator(device=device).manual_seed(999)
+    mem_ids, _, _ = make_multikey_batch(
+        1, args.eval_len, args.eval_pairs, args.num_queries,
+        args.key_count, args.val_count, cfg.vocab_size, device, generator=g_mem,
+    )
+    cache = model.create_cache(1, dtype=amp_dtype, device=device, initial_blocks=4)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+        model(mem_ids, cache=cache)
+    mstats = cache.memory_stats()
+
+    acc_all_rec = None
+    acc_all_kv = None
+    if mixer_type in ("ark_gdn", "ark_v1"):
+        acc_all_rec = evaluate_recall(
+            model, num_batches=args.eval_batches, batch_size=args.batch_size,
+            seq_len=args.seq_len, num_pairs=args.num_pairs, num_queries=args.num_queries,
+            key_count=args.key_count, val_count=args.val_count, device=device, amp_dtype=amp_dtype,
+            force_routing="all_recurrent",
+        )["acc_pct"]
+        acc_all_kv = evaluate_recall(
+            model, num_batches=args.eval_batches, batch_size=args.batch_size,
+            seq_len=args.seq_len, num_pairs=args.num_pairs, num_queries=args.num_queries,
+            key_count=args.key_count, val_count=args.val_count, device=device, amp_dtype=amp_dtype,
+            force_routing="all_kv",
+        )["acc_pct"]
+
+    return {
+        "mixer_type": mixer_type,
+        "params": n_params,
+        "train_sec": round(elapsed, 2),
+        "acc_id_pct": round(id_res["acc_pct"], 2),
+        "kv_id_pct": round(id_res["kv_pct"], 2),
+        "needle_kv_pct": round(id_res["needle_kv_pct"], 2),
+        "noise_kv_pct": round(id_res["noise_kv_pct"], 2),
+        "acc_ood_pct": round(ood_res["acc_pct"], 2),
+        "kv_ood_pct": round(ood_res["kv_pct"], 2),
+        "acc_all_recurrent_pct": round(acc_all_rec, 2) if acc_all_rec is not None else None,
+        "acc_all_kv_pct": round(acc_all_kv, 2) if acc_all_kv is not None else None,
+        "cache_total_mib": round(mstats["total_allocated_mib"], 3),
+        "cache_dense_mib": round(mstats["dense_kv_mib"], 3),
+        "cache_ratio_vs_dense": round(mstats["compression_vs_dense"], 3),
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Path A Multi-Key Associative Recall Bakeoff")
+    p.add_argument("--arms", nargs="+", default=["ark_gdn", "ark_v1", "gdn_hybrid", "gdn_only", "full_attn"])
+    p.add_argument("--preset", default="tiny", choices=["tiny", "150m"])
+    p.add_argument("--steps", type=int, default=900)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--seq-len", type=int, default=256)
+    p.add_argument("--num-pairs", type=int, default=16)
+    p.add_argument("--num-queries", type=int, default=16)
+    p.add_argument("--key-count", type=int, default=32)
+    p.add_argument("--val-count", type=int, default=32)
+    p.add_argument("--vocab-size", type=int, default=256)
+    p.add_argument("--eval-len", type=int, default=512)
+    p.add_argument("--eval-pairs", type=int, default=24)
+    p.add_argument("--eval-batches", type=int, default=16)
+    p.add_argument("--kv-budget", type=float, default=0.15)
+    p.add_argument("--pos-encoding", default="rope", choices=["rope", "fox", "nope"])
+    p.add_argument("--aux-queries", type=int, default=16)
+    p.add_argument("--router-loss-mode", default="gdn_residual_kl", choices=["gdn_residual_kl", "actual_gdn_kl"])
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--out-json", type=str, default=None)
+    args = p.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(
+        f"Device: {device} | train T={args.seq_len} ({args.num_pairs} pairs, B={args.batch_size}) | "
+        f"OOD T={args.eval_len} ({args.eval_pairs} pairs) | kv_budget={args.kv_budget:.0%}"
+    )
+
+    results = []
+    for arm in args.arms:
+        print(f"\n=== Running {arm} ===")
+        results.append(run_arm(arm, args, device))
+
+    print("\n" + "=" * 124)
+    print(
+        f"{'Model':11s} | {'Params':>7s} | {'ID Acc':>7s} | {'OOD Acc':>7s} | {'KV Kept':>7s} | "
+        f"{'NeedleKV':>8s} | {'NoiseKV':>7s} | {'All-Rec':>7s} | {'All-KV':>7s} | {'vs Dense':>8s} | {'Time':>6s}"
+    )
+    print("-" * 124)
+    for r in results:
+        rec = f"{r['acc_all_recurrent_pct']:6.1f}%" if r["acc_all_recurrent_pct"] is not None else "    n/a"
+        akv = f"{r['acc_all_kv_pct']:6.1f}%" if r["acc_all_kv_pct"] is not None else "    n/a"
+        nkv = f"{r['needle_kv_pct']:7.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "     n/a"
+        dkv = f"{r['noise_kv_pct']:6.1f}%" if r["mixer_type"] in ("ark_gdn", "ark_v1") else "    n/a"
+        print(
+            f"{r['mixer_type']:11s} | {r['params']/1e6:6.2f}M | {r['acc_id_pct']:6.1f}% | {r['acc_ood_pct']:6.1f}% | "
+            f"{r['kv_id_pct']:6.1f}% | {nkv} | {dkv} | {rec} | {akv} | "
+            f"{r['cache_ratio_vs_dense']:7.2f}x | {r['train_sec']:5.1f}s"
+        )
+    print("=" * 124)
+
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_json).write_text(json.dumps(results, indent=2) + "\n")
+        print(f"Saved results to {args.out_json}")
+
+
+if __name__ == "__main__":
+    main()

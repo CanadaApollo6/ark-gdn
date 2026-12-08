@@ -1,0 +1,82 @@
+import pytest
+import torch
+
+from ark_gdn.config import ArkGDNConfig
+from ark_gdn.distill import (
+    convert_hf_causal_lm,
+    export_for_m3tis,
+    stage1_gdn_transfer,
+    stage2_router_calibration,
+    stage3_e2e_recovery,
+)
+from ark_gdn.model import ArkGDNForCausalLM
+
+transformers = pytest.importorskip("transformers")
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def test_path_b_qwen3_conversion_exactness_and_3stage_distill(tmp_path) -> None:
+    """Convert a tiny HF Qwen3 model -> Ark-GDN: verify step-0 RoPE parity, 3 stages, and M3TiS export."""
+    torch.manual_seed(0)
+    hf_cfg = transformers.Qwen3Config(
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=512,
+        rope_theta=10_000.0,
+        tie_word_embeddings=True,
+    )
+    teacher = transformers.Qwen3ForCausalLM(hf_cfg).to(DEVICE).eval()
+    student = convert_hf_causal_lm(teacher, target_kv_budget=0.15, gdn_lora_rank=16)
+
+    # 1. Step-0 exact RoPE + QK-RMSNorm parity under force_routing='all_kv'
+    sample = torch.randint(0, 256, (2, 48), device=DEVICE)
+    with torch.no_grad():
+        t_logits = teacher(sample).logits.float()
+        s_logits = student(sample, force_routing="all_kv").logits.float()
+    max_diff = (t_logits - s_logits).abs().max().item()
+    assert max_diff < 1e-4, f"Step-0 RoPE parity failed: max_diff={max_diff}"
+
+    # 2. Run all 3 distillation stages on synthetic batches
+    def batch_gen(n: int):
+        g = torch.Generator(device=DEVICE).manual_seed(123)
+        for _ in range(n):
+            yield torch.randint(0, 256, (2, 48), device=DEVICE, generator=g)
+
+    m1 = stage1_gdn_transfer(student, batch_gen(12), lr=1e-2, max_steps=12)
+    assert m1.end_loss < m1.start_loss, f"Stage 1 did not reduce GDN transfer MSE: {m1}"
+
+    m2 = stage2_router_calibration(student, batch_gen(12), lr=1e-2, max_steps=12)
+    assert m2.steps == 12
+
+    m3 = stage3_e2e_recovery(student, batch_gen(8), teacher=teacher, lr=1e-3, max_steps=8)
+    assert m3.steps == 8
+
+    # 3. Export for M3TiS and reload cleanly
+    out_dir = export_for_m3tis(student, tmp_path / "m3tis_export")
+    assert (out_dir / "config.json").exists()
+    assert (out_dir / "model.safetensors").exists() or (out_dir / "model.pt").exists()
+
+    # Reload weights into a fresh ArkGDNForCausalLM and verify identical logits
+    meta = (out_dir / "config.json").read_text()
+    assert '"m3tis_export_version": 1' in meta
+    cfg_dict = __import__("json").loads(meta)
+    for extra in ("architectures", "model_type", "m3tis_export_version"):
+        cfg_dict.pop(extra, None)
+    reloaded = ArkGDNForCausalLM(ArkGDNConfig(**cfg_dict)).to(DEVICE).eval()
+    if (out_dir / "model.safetensors").exists():
+        from safetensors.torch import load_file
+
+        sd = load_file(str(out_dir / "model.safetensors"), device=str(DEVICE))
+    else:
+        sd = torch.load(out_dir / "model.pt", map_location=DEVICE, weights_only=True)
+    reloaded.load_state_dict(sd, strict=False)
+    student.eval()
+    with torch.no_grad():
+        a = student(sample).logits
+        b = reloaded(sample).logits
+    assert torch.allclose(a, b, atol=1e-5, rtol=1e-5)

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ark-gdn"
+version = "0.1.0"
+description = "Ark v2: Attention Routing Kernels with Gated DeltaNet, RoPE-preserving paged KV, and MOHAWK/RAD-style distillation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "torch>=2.4",
+    "triton>=3.0",
+    "flash-linear-attention>=0.4",
+    "einops>=0.8",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "transformers>=4.48",
+    "datasets>=3.0",
+    "safetensors>=0.4",
+]
+colab = [
+    "transformers>=4.48",
+    "datasets>=3.0",
+    "safetensors>=0.4",
+    "accelerate>=1.0",
+    "matplotlib>=3.9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ark_gdn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
