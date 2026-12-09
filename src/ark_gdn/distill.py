@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -9,7 +10,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ark_gdn.block_exit import (
+    BlockExitArkGDNForCausalLM,
+    BlockExitArkGDNLayer,
+    BlockExitConfig,
+    _base_local_sink_attention_prefill,
+    _decayed_evicted_count,
+    _running_zscore_causal,
+    _safe_linear,
+)
 from ark_gdn.config import ArkGDNConfig
+from ark_gdn.gdn_branch import gdn_prefill
+from ark_gdn.layer import apply_rope
 from ark_gdn.model import ArkGDNForCausalLM
 from ark_gdn.routing import AdaptiveBudgetController
 
@@ -487,3 +499,573 @@ def export_for_m3tis(model: ArkGDNForCausalLM, out_dir: str | Path) -> Path:
     except ImportError:
         torch.save(state, out_path / "model.pt")
     return out_path
+
+
+# ---------------------------------------------------------------------------
+# Block-Routed Window-Exit Ark-GDN Frozen-Backbone Side-Adapter (Path B v2)
+# ---------------------------------------------------------------------------
+
+
+def convert_hf_to_block_exit_adapter(
+    hf_model: nn.Module,
+    *,
+    sink_tokens: int = 4,
+    local_window: int = 64,
+    block_span: int = 16,
+    target_global_kv_budget: float = 0.10,
+    gdn_q_lora_rank: int = 64,
+    gdn_k_lora_rank: int = 64,
+    gdn_v_lora_rank: int = 32,
+    kv_block_size: int = 32,
+) -> BlockExitArkGDNForCausalLM:
+    """Wrap a pretrained HF Llama / Qwen2 / Qwen3 CausalLM with a frozen-backbone Block-Exit Ark-GDN side-adapter.
+
+    100% of pretrained backbone weights stay frozen in `hf_model`'s dtype (e.g. BF16 on CUDA) to
+    minimize VRAM and guarantee zero catastrophic forgetting; ONLY the ~2% trainable side-adapter
+    parameters are held in FP32 master precision for exact AdamW updates under BF16 autocast.
+    """
+    hc = hf_model.config
+    inner = hf_model.model
+    first_attn = inner.layers[0].self_attn
+    has_qkv_bias = first_attn.q_proj.bias is not None
+    has_qk_norm = hasattr(first_attn, "q_norm") and first_attn.q_norm is not None
+
+    head_dim = getattr(hc, "head_dim", None) or (hc.hidden_size // hc.num_attention_heads)
+    rope_theta = _check_supported_rope(hc)
+
+    cfg = BlockExitConfig(
+        vocab_size=int(hc.vocab_size),
+        hidden_size=int(hc.hidden_size),
+        intermediate_size=int(hc.intermediate_size),
+        num_hidden_layers=int(hc.num_hidden_layers),
+        num_heads=int(hc.num_attention_heads),
+        num_kv_heads=int(getattr(hc, "num_key_value_heads", hc.num_attention_heads)),
+        head_dim=int(head_dim),
+        max_position_embeddings=int(getattr(hc, "max_position_embeddings", 32_768)),
+        rope_theta=float(rope_theta),
+        rms_norm_eps=float(getattr(hc, "rms_norm_eps", 1e-6)),
+        tie_word_embeddings=bool(getattr(hc, "tie_word_embeddings", False)),
+        qkv_bias=has_qkv_bias,
+        qk_norm=has_qk_norm,
+        sink_tokens=sink_tokens,
+        local_window=local_window,
+        block_span=block_span,
+        target_global_kv_budget=target_global_kv_budget,
+        gdn_q_lora_rank=gdn_q_lora_rank,
+        gdn_k_lora_rank=gdn_k_lora_rank,
+        gdn_v_lora_rank=gdn_v_lora_rank,
+        kv_block_size=kv_block_size,
+    )
+
+    ref_param = next(hf_model.parameters())
+    backbone_dtype = ref_param.dtype
+    device = ref_param.device
+    student = BlockExitArkGDNForCausalLM(cfg).to(device=device, dtype=backbone_dtype)
+
+    # Promote ONLY the lightweight trainable side-adapter parameters to FP32 master weights!
+    prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
+    for blk in student.layers:
+        for name, mod in blk.mixer.named_modules():
+            if any(name == pref or name.startswith(pref) for pref in prefixes):
+                mod.to(dtype=torch.float32)
+        for name, p in blk.mixer.named_parameters(recurse=False):
+            if any(name.startswith(pref) for pref in prefixes):
+                p.data = p.data.float()
+
+    with torch.no_grad():
+        student.embed_tokens.weight.copy_(inner.embed_tokens.weight.to(dtype=backbone_dtype))
+        student.norm.weight.copy_(inner.norm.weight.to(dtype=backbone_dtype))
+        if not cfg.tie_word_embeddings:
+            student.lm_head.weight.copy_(hf_model.lm_head.weight.to(dtype=backbone_dtype))
+
+        for dst_block, src_layer in zip(student.layers, inner.layers):
+            dst_block.attn_norm.weight.copy_(src_layer.input_layernorm.weight.to(dtype=backbone_dtype))
+            dst_block.mlp_norm.weight.copy_(src_layer.post_attention_layernorm.weight.to(dtype=backbone_dtype))
+            _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
+            _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
+            _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
+
+            src_attn = src_layer.self_attn
+            dst_mix = dst_block.mixer
+            _copy_linear(dst_mix.q_proj, src_attn.q_proj)
+            _copy_linear(dst_mix.k_proj, src_attn.k_proj)
+            _copy_linear(dst_mix.v_proj, src_attn.v_proj)
+            _copy_linear(dst_mix.o_proj, src_attn.o_proj)
+
+            if has_qk_norm and dst_mix.q_norm is not None and dst_mix.k_norm is not None:
+                dst_mix.q_norm.weight.copy_(src_attn.q_norm.weight.to(dtype=backbone_dtype))
+                dst_mix.k_norm.weight.copy_(src_attn.k_norm.weight.to(dtype=backbone_dtype))
+                if dst_mix.q_norm_rec is not None and dst_mix.k_norm_rec is not None:
+                    dst_mix.q_norm_rec.weight.copy_(src_attn.q_norm.weight.float())
+                    dst_mix.k_norm_rec.weight.copy_(src_attn.k_norm.weight.float())
+
+    student.freeze_backbone()
+    return student
+
+
+def stage1_block_exit_transfer(
+    student: BlockExitArkGDNForCausalLM,
+    batches: Iterable[torch.Tensor],
+    *,
+    lr: float = 4e-3,
+    max_steps: int = 200,
+    amp_dtype: torch.dtype | None = None,
+) -> DistillStageMetrics:
+    """Stage 1: O(1)-layer-VRAM parallel per-layer distillation of the Block-Exit Ark-GDN side-adapter.
+
+    Backbone stays 100% frozen. On each layer, directly supervises:
+      1. Bounded Block-Exit router against Oracle MAX block importance (`max_t P(t, j)`).
+      2. Complementary W-delayed signed-V GDN against exact teacher dropped-set output `O_D(t)`.
+      3. Exact partition-ratio merge gate against full teacher attention output `O_full(t)`.
+    """
+    student.freeze_backbone()
+    # router_threshold is calibrated directly via quantiles, not gradient descent
+    train_params = [p for n, p in student.named_parameters() if p.requires_grad and not n.endswith("router_threshold")]
+    opt = torch.optim.AdamW(train_params, lr=lr, weight_decay=0.0)
+    student.train()
+
+    device = next(student.parameters()).device
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    cfg = student.config
+    L = len(student.layers)
+    H_q, H_kv, G, D = cfg.num_heads, cfg.num_kv_heads, cfg.num_kv_groups, cfg.head_dim
+    S, W, B_span = cfg.sink_tokens, cfg.local_window, cfg.block_span
+    scale = D ** -0.5
+
+    first_loss = 0.0
+    last_loss = 0.0
+    steps = 0
+
+    for input_ids in batches:
+        if steps >= max_steps:
+            break
+        input_ids = input_ids.to(device)
+        B, T = input_ids.shape
+        if T <= S + W:
+            raise ValueError(f"stage1_block_exit_transfer requires seq_len T={T} > S+W={S + W}")
+
+        opt.zero_grad(set_to_none=True)
+
+        # Collect exact teacher trajectory once under no_grad
+        h_ins: list[torch.Tensor] = []
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            x = student.embed_tokens(input_ids)
+            for blk in student.layers:
+                h = blk.attn_norm(x)
+                h_ins.append(h.detach())
+                x = x + blk.mixer(h, rotary=student.rotary, force_routing="all_kv")
+                x = x + blk.mlp(blk.mlp_norm(x))
+
+        pos = torch.arange(T, device=device)
+        dist = pos.unsqueeze(1) - pos.unsqueeze(0)
+        causal = dist >= 0
+        sink_2d = pos.unsqueeze(0) < S
+        base_2d = causal & (sink_2d | (dist < W))
+        old_2d = dist >= W
+        cos, sin = student.rotary(T, offset=0, device=device)
+
+        evict_end = T - W
+        n_evicted = evict_end - S
+        n_decided_blocks = (n_evicted + B_span - 1) // B_span
+        decided_end = S + n_decided_blocks * B_span
+        k_blks = max(1, int(round(cfg.target_global_kv_budget * n_decided_blocks)))
+        k_blks = min(k_blks, n_decided_blocks)
+        pos_w = torch.tensor(max((1.0 - cfg.target_global_kv_budget) / max(cfg.target_global_kv_budget, 1e-3), 1.0), device=device)
+
+        step_loss = 0.0
+        for blk, h in zip(student.layers, h_ins):
+            m = blk.mixer
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                with torch.no_grad():
+                    q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
+                    v = v_raw.view(B, T, H_kv, D)
+                    k_norope = k_raw.view(B, T, H_kv, D)
+                    q_exp = q_raw.view(B, T, H_q, D)
+                    if m.q_norm is not None and m.k_norm is not None:
+                        q_exp = m.q_norm(q_exp)
+                        k_norope = m.k_norm(k_norope)
+                    q_exp = apply_rope(q_exp, cos, sin).transpose(1, 2)
+                    k_exp = apply_rope(k_norope, cos, sin).transpose(1, 2)
+                    v_bh = v.transpose(1, 2)
+                    k_rep = k_exp.repeat_interleave(G, dim=1)
+                    v_rep = v_bh.repeat_interleave(G, dim=1)
+
+                    scores = (torch.matmul(q_exp.float(), k_rep.float().transpose(-2, -1)) * scale).masked_fill(
+                        ~causal, -math.inf
+                    )
+                    p_full = torch.softmax(scores, dim=-1)
+                    o_full = torch.matmul(p_full, v_rep.float())
+
+                    # Oracle MAX block importance over queries strictly outside Sinks U Local(W)
+                    p_kv_max = p_full.view(B, H_kv, G, T, T).max(dim=2).values
+                    imp_max = (p_kv_max * (causal & (~base_2d)).unsqueeze(0).unsqueeze(0).float()).max(dim=2).values
+                    imp_blk = imp_max[:, :, S:decided_end].view(B, H_kv, n_decided_blocks, B_span)
+                    imp_blk_score = imp_blk.topk(min(2, B_span), dim=-1).values.mean(dim=-1)
+                    oracle_blks = torch.zeros((B, H_kv, n_decided_blocks), device=device, dtype=torch.bool)
+                    oracle_blks.scatter_(2, imp_blk_score.topk(k_blks, dim=-1).indices, True)
+
+                    # Exact O(T*(S+W)) win_mid matching inference bit-for-bit!
+                    _, _, win_mid = _base_local_sink_attention_prefill(
+                        q_exp, k_exp, v_bh,
+                        sink_tokens=S, local_window=W,
+                        win_min_d=cfg.win_min_d, win_obs_w=cfg.win_obs_window,
+                    )
+                    kn = F.normalize(k_norope[:, S:].transpose(1, 2).float(), dim=-1)
+                    kc = kn.cumsum(dim=2)
+                    kp = torch.zeros_like(kn)
+                    if T - S > 1:
+                        kp[:, :, 1:] = F.normalize(kc[:, :, :-1], dim=-1)
+                    knov = (1.0 - (kn * kp).sum(dim=-1)).clamp_min(1e-4)
+                    knov[:, :, 0] = 1e-4
+                    z_knov, _, _, _ = _running_zscore_causal(knov)
+                    z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
+                    z_wmid, _, _, _ = _running_zscore_causal(torch.log(win_mid[:, :, S:decided_end] + 1e-4))
+
+                ws = m.router_stat_weights.float()
+                r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:decided_end].detach()).transpose(1, 2).float())
+                r_tok = (
+                    r_sem
+                    + ws[:, 0].view(1, H_kv, 1) * z_knov[:, :, : decided_end - S]
+                    + ws[:, 1].view(1, H_kv, 1) * z_wmid
+                    + ws[:, 2].view(1, H_kv, 1) * z_vnorm[:, :, : decided_end - S]
+                )
+                r_blk = r_tok.view(B, H_kv, n_decided_blocks, B_span).topk(min(2, B_span), dim=-1).values.mean(dim=-1)
+                loss_r = F.binary_cross_entropy_with_logits(r_blk, oracle_blks.float(), pos_weight=pos_w)
+
+                with torch.no_grad():
+                    keep_blks = torch.zeros((B, H_kv, n_decided_blocks), device=device, dtype=torch.bool)
+                    keep_blks.scatter_(2, r_blk.detach().topk(k_blks, dim=-1).indices, True)
+                    exp_keep = keep_blks.unsqueeze(-1).expand(B, H_kv, n_decided_blocks, B_span).reshape(B, H_kv, -1)
+                    keep_glob = torch.zeros((B, H_kv, T), device=device, dtype=torch.bool)
+                    keep_glob[:, :, S:evict_end] = exp_keep[:, :, :n_evicted]
+
+                    keep_rep = keep_glob.repeat_interleave(G, dim=1).unsqueeze(2)
+                    E_mask = base_2d.unsqueeze(0).unsqueeze(0) | (old_2d.unsqueeze(0).unsqueeze(0) & keep_rep)
+                    D_mask = causal.unsqueeze(0).unsqueeze(0) & (~E_mask)
+                    has_D_mask = D_mask.sum(dim=-1) > 0
+
+                    scores_E = scores.masked_fill(~E_mask, -math.inf)
+                    lse_E = torch.logsumexp(scores_E, dim=-1)
+                    o_E = torch.matmul(torch.softmax(scores_E, dim=-1), v_rep.float())
+
+                    scores_D = scores.masked_fill(~D_mask, -math.inf)
+                    p_D = torch.where(
+                        has_D_mask.unsqueeze(-1),
+                        torch.softmax(torch.where(has_D_mask.unsqueeze(-1), scores_D, torch.zeros_like(scores_D)), dim=-1),
+                        torch.zeros_like(scores_D),
+                    )
+                    o_D = torch.matmul(p_D, v_rep.float())
+
+                # Complementary W-delayed signed-V GDN
+                q_r, k_r, v_r = m._project_gdn_qkv(h, q_raw, k_raw, v_raw)
+                g_raw = m._compute_log_decay(h)
+                beta_raw = torch.sigmoid(_safe_linear(m.b_proj, h)).to(h.dtype)
+                drop_ev = (~keep_glob[:, :, S:evict_end]).transpose(1, 2)
+
+                k_sh = torch.zeros_like(k_r); k_sh[:, S + W :] = k_r[:, S:evict_end]
+                v_sh = torch.zeros_like(v_r); v_sh[:, S + W :] = v_r[:, S:evict_end]
+                g_sh = torch.zeros_like(g_raw); g_sh[:, S + W :] = g_raw[:, S:evict_end]
+                b_sh = torch.zeros_like(beta_raw); b_sh[:, S + W :] = beta_raw[:, S:evict_end] * drop_ev.to(beta_raw.dtype)
+                drop_sh = torch.zeros((B, T, H_kv), device=device, dtype=torch.float32)
+                drop_sh[:, S + W :] = drop_ev.to(torch.float32)
+
+                d_eff_bh, _ = _decayed_evicted_count(g_sh.detach(), drop_sh)
+                o_gdn, _ = gdn_prefill(q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None)
+                o_gdn_bh = o_gdn.transpose(1, 2).float() * m.gdn_scale.float()
+
+                err_D = (o_gdn_bh - o_D).pow(2).sum(dim=-1)
+                norm_D = o_D.pow(2).sum(dim=-1).clamp_min(1e-4)
+                has_any_D = bool(has_D_mask.any().item())
+                loss_g = (err_D[has_D_mask] / norm_D[has_D_mask]).mean() if has_any_D else h.new_zeros((), dtype=torch.float32)
+
+                s_gdn = _safe_linear(m.mass_proj, h).transpose(1, 2).float()
+                ms = F.softplus(m.raw_mass_scale).view(1, H_q, 1)
+                d_rep = d_eff_bh.repeat_interleave(G, dim=1)
+                has_D = d_rep > 1e-6
+                log_d = torch.log1p(d_rep.clamp_min(0.0))
+                w_E = torch.where(has_D, torch.sigmoid(ms * (lse_E - log_d - s_gdn)), torch.ones_like(lse_E))
+                o_merged = w_E.unsqueeze(-1) * o_E + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh
+                err_f = (o_merged - o_full).pow(2).sum(dim=-1)
+                norm_f = o_full.pow(2).sum(dim=-1).clamp_min(1e-4)
+                loss_o = (err_f[has_D_mask] / norm_f[has_D_mask]).mean() if has_any_D else h.new_zeros((), dtype=torch.float32)
+
+                layer_loss = (0.3 * loss_r + 0.5 * loss_g + 2.0 * loss_o) / L
+
+            layer_loss.backward()
+            step_loss += float(layer_loss.item())
+            del scores, p_full, o_full, o_E, o_D, o_gdn, o_gdn_bh, o_merged, layer_loss
+
+        torch.nn.utils.clip_grad_norm_(train_params, 1.0)
+        opt.step()
+        # Keep key-novelty prior anchored so OOD needle retention stays strong!
+        with torch.no_grad():
+            for blk in student.layers:
+                blk.mixer.router_stat_weights[:, 0].clamp_(min=1.0)
+                blk.mixer.router_stat_weights[:, 1].clamp_(0.1, 0.8)
+                blk.mixer.router_stat_weights[:, 2].clamp_(0.0, 0.6)
+
+        del h_ins
+        if steps == 0:
+            first_loss = step_loss
+        last_loss = step_loss
+        steps += 1
+
+    student.zero_grad(set_to_none=True)
+    return DistillStageMetrics(
+        "stage1_block_exit_transfer", steps, first_loss, last_loss, realized_kv_fraction=cfg.target_global_kv_budget
+    )
+
+
+def stage3_block_exit_kl_recovery(
+    student: BlockExitArkGDNForCausalLM,
+    batches: Iterable[torch.Tensor],
+    *,
+    teacher: nn.Module | None = None,
+    lr: float = 1.5e-3,
+    max_steps: int = 60,
+    grad_accum: int = 4,
+    amp_dtype: torch.dtype | None = None,
+) -> DistillStageMetrics:
+    """Stage 3: Pure-KL end-to-end recovery of ONLY the GDN + merge-gate side-adapter (backbone 100% frozen).
+
+    Uses cosine LR decay, gradient accumulation, and pure teacher KL (`labels=None`) so the student
+    recovers the teacher's exact distribution without domain-shift forgetting on NIAH or general QA.
+    """
+    student.freeze_backbone()
+    # Freeze router weights during E2E KL (routing decisions are discrete); optimize GDN + merge gate only
+    gdn_params: list[nn.Parameter] = []
+    for name, p in student.named_parameters():
+        if p.requires_grad and any(k in name for k in ("router_proj", "router_stat_weights", "router_threshold")):
+            p.requires_grad_(False)
+        elif p.requires_grad:
+            gdn_params.append(p)
+
+    opt = torch.optim.AdamW(gdn_params, lr=lr, weight_decay=0.0)
+    student.train()
+    if teacher is not None:
+        teacher.eval()
+
+    device = next(student.parameters()).device
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    batch_iter = iter(batches)
+
+    first_loss = 0.0
+    last_loss = 0.0
+    steps = 0
+
+    for step in range(1, max_steps + 1):
+        lr_now = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(max_steps, 1))))
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+        opt.zero_grad(set_to_none=True)
+
+        acc_kl = 0.0
+        micro_done = 0
+        for _ in range(grad_accum):
+            try:
+                input_ids = next(batch_iter).to(device)
+            except StopIteration:
+                break
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                if teacher is not None:
+                    t_logits = teacher(input_ids).logits.detach()
+                else:
+                    t_logits = student(input_ids, force_routing="all_kv").detach()
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                s_logits = student(input_ids, routing_policy="topk", force_routing="learned")
+                loss = chunked_logit_kl(s_logits, t_logits, labels=None, kl_weight=1.0) / grad_accum
+            loss.backward()
+            acc_kl += float(loss.item())
+            micro_done += 1
+            del t_logits, s_logits, loss
+
+        if micro_done == 0:
+            break
+        if micro_done < grad_accum:
+            scale_fix = grad_accum / micro_done
+            for p in gdn_params:
+                if p.grad is not None:
+                    p.grad.mul_(scale_fix)
+            acc_kl *= scale_fix
+
+        torch.nn.utils.clip_grad_norm_(gdn_params, 1.0)
+        opt.step()
+
+        if steps == 0:
+            first_loss = acc_kl
+        last_loss = acc_kl
+        steps += 1
+
+    student.zero_grad(set_to_none=True)
+    return DistillStageMetrics(
+        "stage3_block_exit_kl_recovery",
+        steps,
+        first_loss,
+        last_loss,
+        realized_kv_fraction=student.config.target_global_kv_budget,
+    )
+
+
+@torch.no_grad()
+def calibrate_block_exit_thresholds(
+    student: BlockExitArkGDNForCausalLM,
+    batches: Iterable[torch.Tensor],
+    *,
+    target_global_kv_budget: float | None = None,
+    amp_dtype: torch.dtype | None = None,
+) -> float:
+    """Calibrate per-KV-head `router_threshold` quantiles sequentially under true streaming `learned` routing.
+
+    Runs layer-by-layer in O(T * (S + W)) memory per layer (zero O(T^2) allocation) over causally
+    z-normalized block scores `z_blk`, propagating each layer's calibrated threshold forward so
+    downstream layers see exact post-GDN hidden states. Returns the in-sample quantile retention
+    fraction on `batches`.
+    """
+    student.eval()
+    device = next(student.parameters()).device
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    cfg = student.config
+    budget = cfg.target_global_kv_budget if target_global_kv_budget is None else target_global_kv_budget
+    S, W = cfg.sink_tokens, cfg.local_window
+    H_q, H_kv, D = cfg.num_heads, cfg.num_kv_heads, cfg.head_dim
+
+    xs_cpu: list[torch.Tensor] = []
+    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+        for input_ids in batches:
+            if input_ids.shape[1] <= S + W:
+                continue
+            xs_cpu.append(student.embed_tokens(input_ids.to(device)).cpu())
+    if not xs_cpu:
+        return 0.0
+
+    kept_total = 0
+    cand_total = 0
+    q_level = min(max(1.0 - budget, 0.0), 1.0)
+
+    for blk in student.layers:
+        m = blk.mixer
+        layer_scores: list[torch.Tensor] = []
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            for x_cpu in xs_cpu:
+                x = x_cpu.to(device)
+                B, T, _ = x.shape
+                cos, sin = student.rotary(T, offset=0, device=device)
+                h = blk.attn_norm(x)
+                q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
+                v = v_raw.view(B, T, H_kv, D)
+                k_norope = k_raw.view(B, T, H_kv, D)
+                q_exp = q_raw.view(B, T, H_q, D)
+                if m.q_norm is not None and m.k_norm is not None:
+                    q_exp = m.q_norm(q_exp)
+                    k_norope = m.k_norm(k_norope)
+                q_bh = apply_rope(q_exp, cos, sin).transpose(1, 2)
+                k_bh = apply_rope(k_norope, cos, sin).transpose(1, 2)
+                v_bh = v.transpose(1, 2)
+                _, _, win_mid = _base_local_sink_attention_prefill(
+                    q_bh, k_bh, v_bh,
+                    sink_tokens=S, local_window=W,
+                    win_min_d=cfg.win_min_d, win_obs_w=cfg.win_obs_window,
+                )
+                kn = F.normalize(k_norope[:, S:].transpose(1, 2).float(), dim=-1)
+                kc = kn.cumsum(dim=2)
+                kp = torch.zeros_like(kn)
+                if T - S > 1:
+                    kp[:, :, 1:] = F.normalize(kc[:, :, :-1], dim=-1)
+                knov = (1.0 - (kn * kp).sum(dim=-1)).clamp_min(1e-4)
+                knov[:, :, 0] = 1e-4
+                z_knov, _, _, _ = _running_zscore_causal(knov)
+                z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
+                ws = m.router_stat_weights.float()
+                r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:]).transpose(1, 2).float())
+                partial = torch.zeros((B, H_kv, T), device=device, dtype=torch.float32)
+                partial[:, :, S:] = r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm
+                _, z_blk, _, _, _, _, _, _, _ = m._score_and_mask_blocks(
+                    partial, win_mid, routing_policy="threshold", global_kv_budget=budget
+                )
+                if z_blk.numel() > 0:
+                    layer_scores.append(z_blk.transpose(0, 1).reshape(H_kv, -1).cpu())
+
+        if layer_scores:
+            cat = torch.cat(layer_scores, dim=-1)  # [H_kv, N_total]
+            thrs = torch.quantile(cat, q_level, dim=-1)
+            m.router_threshold.data.copy_(thrs.to(device=device, dtype=m.router_threshold.dtype))
+            kept_total += int((cat >= thrs.unsqueeze(-1)).sum().item())
+            cand_total += int(cat.numel())
+
+        # Propagate using this layer's newly calibrated streaming threshold + GDN!
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            for idx in range(len(xs_cpu)):
+                x = xs_cpu[idx].to(device)
+                x = blk(x, rotary=student.rotary, routing_policy="threshold", force_routing="learned")
+                xs_cpu[idx] = x.cpu()
+
+    return kept_total / max(cand_total, 1)
+
+
+def export_side_adapter(
+    model: BlockExitArkGDNForCausalLM,
+    out_dir: str | Path,
+    *,
+    weight_dtype: torch.dtype = torch.bfloat16,
+    base_model_id: str | None = None,
+) -> Path:
+    """Export ONLY the lightweight (~2%) Block-Exit Ark-GDN side-adapter weights for M3TiS / HF reuse."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    meta = model.config.to_dict()
+    meta["adapter_type"] = "block_exit_ark_gdn"
+    meta["m3tis_adapter_version"] = 1
+    if base_model_id is not None:
+        meta["base_model_id"] = base_model_id
+    (out_path / "adapter_config.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    fp32_keep = ("A_log", "dt_bias", "raw_mass_scale", "router_threshold", "router_stat_weights", "gdn_scale")
+    raw_state = model.adapter_state_dict()
+    state = {
+        k: (v.float() if any(s in k for s in fp32_keep) else v.to(dtype=weight_dtype)).contiguous()
+        for k, v in raw_state.items()
+    }
+    try:
+        from safetensors.torch import save_file
+
+        save_file(state, str(out_path / "ark_gdn_adapter.safetensors"))
+    except ImportError:
+        torch.save(state, out_path / "ark_gdn_adapter.pt")
+    return out_path
+
+
+def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path) -> None:
+    """Load an exported Block-Exit Ark-GDN side-adapter onto a converted frozen backbone."""
+    ad_path = Path(adapter_dir)
+    cfg_file = ad_path / "adapter_config.json"
+    if cfg_file.exists():
+        meta = json.loads(cfg_file.read_text())
+        for key in ("sink_tokens", "local_window", "block_span"):
+            if key in meta and int(meta[key]) != int(getattr(model.config, key)):
+                raise ValueError(
+                    f"Side-adapter {key}={meta[key]} does not match model.config.{key}={getattr(model.config, key)}"
+                )
+    st_file = ad_path / "ark_gdn_adapter.safetensors"
+    pt_file = ad_path / "ark_gdn_adapter.pt"
+    device = next(model.parameters()).device
+    if st_file.exists():
+        from safetensors.torch import load_file
+
+        sd = load_file(str(st_file), device=str(device))
+    elif pt_file.exists():
+        sd = torch.load(pt_file, map_location=device, weights_only=True)
+    else:
+        raise FileNotFoundError(f"No side-adapter weights found in {ad_path}")
+
+    expected = set(model.adapter_state_dict().keys())
+    loaded = set(sd.keys())
+    missing = sorted(expected - loaded)
+    if missing:
+        raise ValueError(f"Side-adapter missing {len(missing)} keys (first 5: {missing[:5]})")
+
+    with torch.no_grad():
+        named_params = dict(model.named_parameters())
+        for k, v in sd.items():
+            if k in named_params:
+                named_params[k].copy_(v.to(device=named_params[k].device, dtype=named_params[k].dtype))

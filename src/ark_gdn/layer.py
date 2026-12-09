@@ -107,9 +107,12 @@ class RotaryEmbedding(nn.Module):
 
     def forward(self, seq_len: int, offset: int = 0, device: torch.device | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         need = offset + seq_len
-        target_dev = device if device is not None else self.inv_freq.device
+        target_dev = torch.device(device) if device is not None else self.inv_freq.device
+        if target_dev.type == "cuda" and target_dev.index is None:
+            target_dev = torch.device("cuda", torch.cuda.current_device())
         if need > self._cached_len or self._cos.device != target_dev:
-            self._build_cache(max(need, self._cached_len * 2 if self._cached_len else need), target_dev)
+            new_len = max(need, self._cached_len * 2) if need > self._cached_len else max(need, self._cached_len)
+            self._build_cache(new_len, target_dev)
         return self._cos[offset:need], self._sin[offset:need]
 
 
