@@ -59,7 +59,7 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The 40-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config validation), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
+The 43-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, gradient checkpointing exact gradient parity, training callbacks and atomic checkpoint resume, API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config validation), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
 
 ## Measured RTX 3090 results
 
@@ -86,7 +86,7 @@ Key measured findings from these two runs:
 
 - **Complementary signed-V GDN removes 42% to 67% of the sparse-KV PPL gap.** On `Qwen/Qwen3-1.7B`, adding the complementary GDN branch removes 67.2% of the gap at 1K (`5.337` to `4.373`, `-0.964`, `1.12x` teacher) and 60.4% at OOD 2K (`4.961` to `3.884`, `-1.077`, `1.22x` teacher), while improving 2K NIAH from `3/8` to `4/8`. On `Qwen/Qwen3-0.6B`, GDN removes 43.5% at 1K and 41.8% at OOD 2K (`5.654` to `4.737`, `-0.917`) while matching `no_gdn_topk` at `6/8` on 2K NIAH.
 - **Scaling improves both efficiency and quality.** Moving from `0.6B` to `1.7B` halves relative side-adapter size (`2.01%` to `1.03%`) and narrows the streaming PPL gap to teacher (`1.24x` to `1.12x` at 1K, `1.38x` to `1.23x` at OOD 2K).
-- **Single-GPU training footprint.** Offloading the HF teacher to CPU during training keeps peak VRAM at `8.34 GiB` (`0.6B`) and `11.28 GiB` (`1.7B`) on one RTX 3090.
+- **Single-GPU training footprint.** Offloading the HF teacher to CPU during training keeps peak VRAM at `8.34 GiB` (`0.6B`) and `11.28 GiB` (`1.7B`) without checkpointing at `T = 1024`. Enabling `--grad-checkpointing` drops `0.6B` peak VRAM to `3.91 GiB` even at `--stage3-seq-len 2048`.
 - **Remaining gap for larger training runs.** These 3-minute runs process ~530K tokens at `T = 1024` (204.8K Stage 1 + 327.7K Stage 3). Closing the remaining NIAH gap (`3/8 to 6/8` vs `8/8` teacher) on FineWeb-Edu plus longer-context (`T = 2048 to 4096`) Stage 3 training on Colab A100/H100 is the next scaling step.
 
 ### BlockExitArkCache real VRAM and attention-kernel latency vs fair GQA dense KV
@@ -137,7 +137,7 @@ Measured observations and limits of this 3.1M smoke run:
 
 ## Colab workflow (Path A and Path B v2)
 
-1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, or `Qwen/Qwen3-4B` over streaming `HuggingFaceFW/fineweb-edu` and export `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 1`) for M3TiS.
+1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, or `Qwen/Qwen3-4B` over streaming `HuggingFaceFW/fineweb-edu` with decoupled `--stage3-seq-len 2048` or `4096`, `--grad-checkpointing`, atomic Drive checkpointing (`--save-every`, `--resume`), optional disjoint synthetic retrieval mixing (`--niah-mix-prob`), and multi-length streaming NIAH (`--niah-lengths 2000 4000 8000`), exporting `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 1`) for M3TiS.
 2. Open `notebooks/01_path_a_ark_gdn_colab.ipynb` on a Colab A100/H100 runtime to run the 3-seed multi-key bakeoff, VRAM benchmark, and 150M/400M FineWeb-Edu training (`B = 4 x grad-accum = 16` uses `~28 GiB` allocated / `~33 GiB` reserved with Qwen's 151K vocab, fitting a 40 GB A100).
 
 ## License

@@ -362,3 +362,128 @@ def test_block_exit_guards_decode_policy_stage1_empty_drop_and_config_mismatch(t
     wrong_model = BlockExitArkGDNForCausalLM(wrong_cfg).to(DEVICE)
     with pytest.raises(ValueError, match="block_span"):
         load_side_adapter(wrong_model, ad_dir)
+
+
+def test_block_exit_gradient_checkpointing_matches_exact_grads() -> None:
+    """Gradient checkpointing produces identical logits and adapter gradients even when backbone & embeddings are frozen."""
+    m_ref = _tiny_block_exit_model(seed=31, dtype=torch.float32)
+    m_ckpt = _tiny_block_exit_model(seed=31, dtype=torch.float32)
+    m_ref.freeze_backbone()
+    m_ckpt.freeze_backbone()
+    m_ckpt.set_gradient_checkpointing(True)
+    m_ref.train()
+    m_ckpt.train()
+
+    ids = torch.randint(0, 128, (2, 72), device=DEVICE)
+    out_ref = m_ref(ids, routing_policy="topk", global_kv_budget=0.20, force_routing="learned")
+    out_ckpt = m_ckpt(ids, routing_policy="topk", global_kv_budget=0.20, force_routing="learned")
+    assert torch.allclose(out_ref, out_ckpt, atol=1e-5, rtol=1e-5)
+
+    out_ref.pow(2).mean().backward()
+    out_ckpt.pow(2).mean().backward()
+
+    checked = 0
+    for (n, p_ref), (_, p_ckpt) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+        if not p_ref.requires_grad:
+            assert p_ref.grad is None and p_ckpt.grad is None
+            continue
+        if p_ref.grad is None:
+            assert p_ckpt.grad is None
+            continue
+        assert p_ckpt.grad is not None, f"Missing checkpointed grad for {n}"
+        assert torch.allclose(p_ref.grad, p_ckpt.grad, atol=1e-5, rtol=1e-4), (
+            f"Grad mismatch on {n}: max={(p_ref.grad - p_ckpt.grad).abs().max().item():.2e}"
+        )
+        checked += 1
+    assert checked >= 12
+
+
+def test_stage1_and_stage3_callbacks_and_resume_start_step(tmp_path) -> None:
+    """Verify start_step skip/resume, on_step_end callbacks, and atomic checkpoint overwrite."""
+    model = _tiny_block_exit_model(seed=37, dtype=torch.float32)
+    batches = [torch.randint(0, 128, (1, 64), device=DEVICE) for _ in range(10)]
+
+    s1_steps: list[int] = []
+    batch_iter = iter(batches)
+    m1 = stage1_block_exit_transfer(
+        model, batch_iter, lr=2e-3, max_steps=3, start_step=1, on_step_end=lambda s, _: s1_steps.append(s)
+    )
+    assert m1.steps == 2 and s1_steps == [2, 3]
+    # Verify Stage 1 pulled exactly (max_steps - start_step) = 2 batches, leaving 8 untouched
+    assert sum(1 for _ in batch_iter) == 8
+
+    # start_step >= max_steps is a clean no-op
+    m1_done = stage1_block_exit_transfer(model, batches, max_steps=3, start_step=3)
+    assert m1_done.steps == 0
+
+    s3_steps: list[int] = []
+    m3 = stage3_block_exit_kl_recovery(
+        model, batches, teacher=None, lr=1e-3, max_steps=4, grad_accum=1, start_step=2,
+        on_step_end=lambda s, _: s3_steps.append(s),
+    )
+    assert m3.steps == 2 and s3_steps == [3, 4]
+
+    # Atomic export overwrites cleanly with no leftover .tmp files
+    ad_dir = export_side_adapter(model, tmp_path / "atomic_ad", weight_dtype=torch.float32)
+    ad_dir = export_side_adapter(model, tmp_path / "atomic_ad", weight_dtype=torch.float32)
+    assert not list(ad_dir.glob("*.tmp"))
+    load_side_adapter(model, ad_dir)
+
+
+def test_distill_side_adapter_hf_stream_resume_skip_and_state_validation() -> None:
+    """Verify HF stream token skipping prevents replay on resume and mismatched resume settings raise."""
+    import importlib.util
+    from collections import deque
+    import itertools
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "distill_side_adapter",
+        Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Simulate uninterrupted Stage 1 (2 steps x B=1 x T=4) + Stage 3 (3 steps x ga=2 x B=1 x T=6)
+    tok_full = iter(range(10_000))
+    s1_full = mod.stream_token_batches(tok_full, 4, 1)
+    s3_full = mod.stream_token_batches(tok_full, 6, 1)
+    full_s1 = [next(s1_full) for _ in range(2)]
+    full_s3 = [next(s3_full) for _ in range(6)]
+
+    # Resume after s1_start=2, s3_start=1 (grad_accum=2 -> 2 micro-batches = 12 tokens already done)
+    tok_res = iter(range(10_000))
+    deque(itertools.islice(tok_res, 2 * 1 * 4), maxlen=0)
+    s3_res = mod.stream_token_batches(tok_res, 6, 1, skip_tokens=1 * 2 * 1 * 6)
+    res_s3 = [next(s3_res) for _ in range(4)]
+    assert all(torch.equal(a, b) for a, b in zip(full_s3[2:], res_s3))
+
+    # 2. Resume state validation rejects changed niah_mix_prob / seq_len / stage3_seq_len / kv_budget / batch_size / grad_accum
+    saved = {
+        "teacher_model": "Qwen/Qwen3-1.7B",
+        "seq_len": 1024,
+        "stage3_seq_len": 2048,
+        "niah_mix_prob": 0.0,
+        "kv_budget": 0.10,
+        "batch_size": 1,
+        "grad_accum": 4,
+    }
+    base_kw = dict(
+        model_id="Qwen/Qwen3-1.7B", seq_len=1024, stage3_seq_len=2048,
+        niah_mix_prob=0.0, kv_budget=0.10, batch_size=1, grad_accum=4,
+    )
+    mod._validate_resume_state(saved, **base_kw)
+    for bad_kw in (
+        {"niah_mix_prob": 0.10},
+        {"seq_len": 512},
+        {"stage3_seq_len": 4096},
+        {"kv_budget": 0.15},
+        {"batch_size": 2},
+        {"grad_accum": 8},
+        {"model_id": "Qwen/Qwen3-4B"},
+    ):
+        kw = dict(base_kw)
+        kw.update(bad_kw)
+        with pytest.raises(ValueError, match="mismatch"):
+            mod._validate_resume_state(saved, **kw)

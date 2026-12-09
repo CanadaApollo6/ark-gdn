@@ -2,22 +2,27 @@
 """Path B v2 CLI: Distill a Frozen-Backbone Block-Exit Ark-GDN Side-Adapter for any HF RoPE model.
 
 Keeps 100% of pretrained backbone weights strictly frozen (BF16 on CUDA) and trains ONLY the
-lightweight (~2%) Block-Exit Ark-GDN side-adapter:
+lightweight (~1-2%) Block-Exit Ark-GDN side-adapter:
   - Contiguous block-exit causal router (S=4 sinks, W=64 local ring, span=16 blocks):
     O(D) key novelty + local window reuse + value norm + bounded 0.4*tanh(router_proj)
   - Complementary W-delayed signed-V GDN (q/k/v LoRA + decay/write gates + per-channel scale)
-  - Exact partition-ratio merge gate (lse_E - log(|D(t)|) - s_gdn)
+  - Decayed effective count merge gate (lse_E - log1p(d_eff) - s_gdn)
 
-Supports both Hugging Face streaming corpora (e.g. FineWeb-Edu on Colab) and local file globs
-(`--local-train-glob`) for fast offline runs. Exports ONLY `ark_gdn_adapter.safetensors` +
-`adapter_config.json` (~24 MB BF16 for Qwen3-0.6B).
+Supports Hugging Face streaming corpora (e.g. FineWeb-Edu on Colab) and local file globs
+(`--local-train-glob` + `--local-eval-files`), decoupled Stage 1 / Stage 3 sequence lengths
+(`--stage3-seq-len`), gradient checkpointing (`--grad-checkpointing`), periodic atomic Drive
+checkpointing + `--resume`, optional disjoint-template synthetic retrieval mix (`--niah-mix-prob`),
+and multi-length streaming NIAH (`--niah-lengths`).
 """
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import glob
+import itertools
 import json
 import math
+import os
 import random
 import time
 from pathlib import Path
@@ -30,38 +35,65 @@ from ark_gdn.distill import (
     calibrate_block_exit_thresholds,
     convert_hf_to_block_exit_adapter,
     export_side_adapter,
+    load_side_adapter,
     stage1_block_exit_transfer,
     stage3_block_exit_kl_recovery,
 )
 
 
-def make_hf_stream(
+def iter_hf_tokens(
     tokenizer,
     dataset_name: str,
     dataset_config: str | None,
-    seq_len: int,
-    batch_size: int,
     split: str = "train",
-) -> Iterator[torch.Tensor]:
+) -> Iterator[int]:
+    """Single-stream Hugging Face token generator (close via `.close()` in a `finally` block)."""
     from datasets import load_dataset
 
     ds = load_dataset(dataset_name, dataset_config, split=split, streaming=True)
     eos = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
-    buf: list[int] = []
-    batch: list[list[int]] = []
     while True:
+        yielded = False
         for row in ds:
             text = row.get("text") or ""
             if not text:
                 continue
-            buf.extend(tokenizer.encode(text, add_special_tokens=False))
-            buf.append(eos)
-            while len(buf) >= seq_len:
-                batch.append(buf[:seq_len])
-                buf = buf[seq_len:]
-                if len(batch) == batch_size:
-                    yield torch.tensor(batch, dtype=torch.long)
-                    batch = []
+            for tid in tokenizer.encode(text, add_special_tokens=False):
+                yield tid
+            yield eos
+            yielded = True
+        if not yielded:
+            raise ValueError(f"HF dataset {dataset_name!r} ({dataset_config!r}, {split!r}) yielded no text rows")
+
+
+def take_token_batches(
+    token_iter: Iterator[int],
+    seq_len: int,
+    batch_size: int,
+    n_batches: int,
+) -> list[torch.Tensor]:
+    out: list[torch.Tensor] = []
+    for _ in range(n_batches):
+        rows: list[list[int]] = []
+        for _ in range(batch_size):
+            seq = [next(token_iter) for _ in range(seq_len)]
+            rows.append(seq)
+        out.append(torch.tensor(rows, dtype=torch.long))
+    return out
+
+
+def stream_token_batches(
+    token_iter: Iterator[int],
+    seq_len: int,
+    batch_size: int,
+    *,
+    skip_tokens: int = 0,
+) -> Iterator[torch.Tensor]:
+    if skip_tokens > 0:
+        deque(itertools.islice(token_iter, skip_tokens), maxlen=0)
+    while True:
+        rows = [[next(token_iter) for _ in range(seq_len)] for _ in range(batch_size)]
+        yield torch.tensor(rows, dtype=torch.long)
 
 
 def make_local_chunks(
@@ -94,15 +126,112 @@ def make_local_chunks(
     return chunks
 
 
-def cycle_chunks(chunks: list[list[int]], batch_size: int) -> Iterator[torch.Tensor]:
-    idx = 0
+def cycle_chunks(chunks: list[list[int]], batch_size: int, start_batch: int = 0) -> Iterator[torch.Tensor]:
     n = len(chunks)
     if n == 0:
         raise ValueError("No token chunks built from local corpus")
+    idx = (start_batch * batch_size) % n
     while True:
         batch = [chunks[(idx + k) % n] for k in range(batch_size)]
-        idx += batch_size
+        idx = (idx + batch_size) % n
         yield torch.tensor(batch, dtype=torch.long)
+
+
+def mix_synthetic_retrieval(
+    batches: Iterator[torch.Tensor],
+    tokenizer,
+    prob: float,
+    *,
+    min_distance: int = 80,
+    seed: int = 1234,
+) -> Iterator[torch.Tensor]:
+    """With probability `prob`, inject a disjoint-template key-value binding + recall pair into each sequence.
+
+    Uses a template and random alphanumeric codes completely disjoint from `eval_streaming_niah`
+    so router supervision (Stage 1) and merge-gate KL recovery (Stage 3) see distant exact-binding
+    events strictly beyond `min_distance` (the local window) without leaking the evaluation format.
+    """
+    if prob <= 0.0:
+        yield from batches
+        return
+    rng = random.Random(seed)
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    for batch in batches:
+        if rng.random() >= prob:
+            yield batch
+            continue
+        out = batch.clone()
+        B, T = out.shape
+        if T < min_distance + 128:
+            yield out
+            continue
+        for b in range(B):
+            key = "".join(rng.choices(alphabet, k=4))
+            val = f"{rng.randint(1000, 9999)}"
+            fact_ids = tokenizer.encode(
+                f"\n[RECORD] Entry {key} maps to {val}. Verify {key} = {val}.\n",
+                add_special_tokens=False,
+            )
+            recall_ids = tokenizer.encode(
+                f"\n[LOOKUP] Entry {key} maps to {val}.\n",
+                add_special_tokens=False,
+            )
+            if not fact_ids or not recall_ids or len(fact_ids) + len(recall_ids) + min_distance + 32 >= T:
+                continue
+            lo = max(16, int(0.08 * T))
+            hi = min(int(0.72 * T), T - len(recall_ids) - len(fact_ids) - min_distance - 16)
+            if hi <= lo:
+                continue
+            ins = rng.randint(lo, hi)
+            slack = min(16, T - ins - len(fact_ids) - len(recall_ids) - min_distance)
+            q_pos = T - len(recall_ids) - (rng.randint(0, slack) if slack > 0 else 0)
+            if q_pos <= ins + len(fact_ids) + min_distance:
+                continue
+            out[b, ins : ins + len(fact_ids)] = torch.tensor(fact_ids, dtype=torch.long)
+            out[b, q_pos : q_pos + len(recall_ids)] = torch.tensor(recall_ids, dtype=torch.long)
+        yield out
+
+
+def _validate_resume_state(
+    saved: dict,
+    *,
+    model_id: str,
+    seq_len: int,
+    stage3_seq_len: int,
+    niah_mix_prob: float,
+    kv_budget: float,
+    batch_size: int,
+    grad_accum: int,
+) -> None:
+    checks = [
+        ("teacher_model", model_id),
+        ("seq_len", seq_len),
+        ("stage3_seq_len", stage3_seq_len),
+        ("niah_mix_prob", niah_mix_prob),
+        ("kv_budget", kv_budget),
+        ("batch_size", batch_size),
+        ("grad_accum", grad_accum),
+    ]
+    for key, cur_val in checks:
+        if key not in saved or saved[key] is None:
+            continue
+        prev_val = saved[key]
+        mismatch = (
+            abs(float(prev_val) - float(cur_val)) > 1e-6
+            if isinstance(cur_val, float)
+            else prev_val != cur_val
+        )
+        if mismatch:
+            raise ValueError(
+                f"Resume {key} mismatch: checkpoint has {prev_val!r}, got {cur_val!r}. "
+                f"Use a new --out-dir or omit --resume when changing training settings."
+            )
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    os.replace(tmp, path)
 
 
 @torch.no_grad()
@@ -133,7 +262,7 @@ def eval_streaming_niah(
     global_kv_budget: float | None = None,
     force_routing: str = "learned",
 ) -> tuple[int, int]:
-    """Evaluate 8-depth verbatim passkey NIAH using real BlockExitArkCache streaming generation!"""
+    """Evaluate 8-depth verbatim passkey NIAH using real BlockExitArkCache streaming generation."""
     codes = ["BLUE-4719", "AMBER-8362", "CEDAR-2940", "QUARTZ-5183", "TIGER-6407", "MAPLE-9135", "CORAL-3581", "SLATE-7026"]
     depths = [0.05, 0.15, 0.25, 0.35, 0.50, 0.65, 0.75, 0.85]
     hits = 0
@@ -145,7 +274,6 @@ def eval_streaming_niah(
         )
         code_toks = tokenizer.encode(" " + code, add_special_tokens=False)
         hay_len = max(ctx_tokens - len(needle) - len(query), 256)
-        # Tile filler if shorter than hay_len
         buf = filler_tokens
         while len(buf) < hay_len:
             buf = buf + filler_tokens
@@ -175,16 +303,20 @@ def eval_streaming_niah(
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Path B v2: Frozen-Backbone Block-Exit Ark-GDN Side-Adapter Distillation")
-    p.add_argument("--model", required=True, help="HF model id or path (e.g. Qwen/Qwen3-0.6B, Qwen/Qwen3-1.7B)")
+    p.add_argument("--model", required=True, help="HF model id or path (e.g. Qwen/Qwen3-0.6B, Qwen/Qwen3-1.7B, Qwen/Qwen3-4B)")
     p.add_argument("--dataset", default="HuggingFaceFW/fineweb-edu")
     p.add_argument("--dataset-config", default="sample-10BT")
     p.add_argument("--local-train-glob", nargs="+", default=None, help="Optional local file globs instead of HF dataset")
-    p.add_argument("--local-eval-files", nargs="+", default=None, help="Optional held-out local eval files")
-    p.add_argument("--niah-haystack-glob", nargs="+", default=None, help="Optional local glob for clean 2K NIAH eval")
-    p.add_argument("--seq-len", type=int, default=1024)
+    p.add_argument("--local-eval-files", nargs="+", default=None, help="Required held-out local eval files when using --local-train-glob")
+    p.add_argument("--niah-haystack-glob", nargs="+", default=None, help="Optional local glob for clean streaming NIAH eval")
+    p.add_argument("--niah-lengths", nargs="+", type=int, default=[2000], help="Context lengths for streaming NIAH eval (e.g. 2000 4000 8000)")
+    p.add_argument("--niah-mix-prob", type=float, default=0.0, help="Optional probability [0, 1] of injecting disjoint synthetic retrieval facts into train batches")
+    p.add_argument("--seq-len", type=int, default=1024, help="Stage 1 sequence length and in-distribution eval length")
+    p.add_argument("--stage3-seq-len", type=int, default=None, help="Optional Stage 3 sequence length (defaults to --seq-len; e.g. 2048 or 4096 on Colab)")
     p.add_argument("--eval-ood-len", type=int, default=2048)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--grad-checkpointing", action="store_true", help="Enable activation checkpointing during Stage 3 to cut VRAM ~4x at 2K-4K")
     p.add_argument("--sink-tokens", type=int, default=4)
     p.add_argument("--local-window", type=int, default=64)
     p.add_argument("--block-span", type=int, default=16)
@@ -194,15 +326,29 @@ def main() -> None:
     p.add_argument("--stage1-lr", type=float, default=4e-3)
     p.add_argument("--stage3-lr", type=float, default=1.5e-3)
     p.add_argument("--eval-batches", type=int, default=8)
+    p.add_argument("--log-every", type=int, default=20, help="Print live step progress every N steps (0 disables)")
+    p.add_argument("--save-every", type=int, default=50, help="Atomically checkpoint side-adapter + train_state.json every N steps (0 disables)")
+    p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing out-dir/train_state.json + ark_gdn_adapter.safetensors (restores adapter weights & LR schedule step; AdamW re-warms)",
+    )
     p.add_argument("--out-dir", default="checkpoints/block_exit_side_adapter")
     args = p.parse_args()
+
+    if not (0.0 <= args.niah_mix_prob <= 1.0):
+        raise ValueError(f"--niah-mix-prob must be in [0, 1], got {args.niah_mix_prob}")
+    s3_seq_len = args.stage3_seq_len if args.stage3_seq_len is not None else args.seq_len
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_file = out_dir / "train_state.json"
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-    print(f"Loading frozen teacher {args.model} ({dtype} on {device})...")
+    print(f"Loading frozen teacher {args.model} ({dtype} on {device})...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model)
     teacher = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
     for param in teacher.parameters():
@@ -220,10 +366,34 @@ def main() -> None:
     n_adapt = sum(p.numel() for p in adapter_params)
     print(
         f"Backbone 100% frozen ({n_total/1e6:.1f}M total) | "
-        f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({100*n_adapt/n_total:.2f}%, {2*n_adapt/1e6:.1f} MB BF16)"
+        f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({100*n_adapt/n_total:.2f}%, {2*n_adapt/1e6:.1f} MB BF16)",
+        flush=True,
     )
 
-    # Build train / eval streams
+    s1_start = 0
+    s3_start = 0
+    if args.resume and state_file.exists():
+        saved = json.loads(state_file.read_text())
+        _validate_resume_state(
+            saved,
+            model_id=args.model,
+            seq_len=args.seq_len,
+            stage3_seq_len=s3_seq_len,
+            niah_mix_prob=args.niah_mix_prob,
+            kv_budget=args.kv_budget,
+            batch_size=args.batch_size,
+            grad_accum=args.grad_accum,
+        )
+        load_side_adapter(student, out_dir)
+        s1_start = min(int(saved.get("stage1_step", 0)), args.stage1_steps)
+        s3_start = min(int(saved.get("stage3_step", 0)), args.stage3_steps)
+        print(
+            f"[Resume] Loaded {out_dir} (stage1_step={s1_start}/{args.stage1_steps}, stage3_step={s3_start}/{args.stage3_steps})",
+            flush=True,
+        )
+
+    # Build train / eval / calibration streams
+    hf_tok_iter: Iterator[int] | None = None
     eval_2k: list[torch.Tensor] = []
     if args.local_train_glob:
         if not args.local_eval_files:
@@ -234,23 +404,41 @@ def main() -> None:
         if args.niah_haystack_glob:
             for pat in args.niah_haystack_glob:
                 excl.update(str(Path(f).resolve()) for f in glob.glob(pat, recursive=True))
-        tr_chunks = make_local_chunks(tok, args.local_train_glob, excl, args.seq_len)
-        stream = cycle_chunks(tr_chunks, args.batch_size)
+        tr_chunks_s1 = make_local_chunks(tok, args.local_train_glob, excl, args.seq_len)
+        if not tr_chunks_s1:
+            raise ValueError(f"No Stage 1 chunks built from --local-train-glob at seq_len={args.seq_len}")
+        stream_s1: Iterator[torch.Tensor] = cycle_chunks(tr_chunks_s1, args.batch_size, start_batch=s1_start)
+        if s3_seq_len != args.seq_len:
+            tr_chunks_s3 = make_local_chunks(tok, args.local_train_glob, excl, s3_seq_len)
+            if not tr_chunks_s3:
+                raise ValueError(f"No Stage 3 chunks built from --local-train-glob at stage3_seq_len={s3_seq_len}")
+            stream_s3: Iterator[torch.Tensor] = cycle_chunks(tr_chunks_s3, args.batch_size, start_batch=s3_start * args.grad_accum)
+            cal_pool = tr_chunks_s3 if len(tr_chunks_s3) >= 4 else tr_chunks_s1
+        else:
+            stream_s3 = cycle_chunks(tr_chunks_s1, args.batch_size, start_batch=args.stage1_steps + s3_start * args.grad_accum)
+            cal_pool = tr_chunks_s1
         ev1_chunks = make_local_chunks(tok, args.local_eval_files, set(), args.seq_len, shuffle=False)
         eval_1k = [torch.tensor([c], dtype=torch.long) for c in ev1_chunks[: args.eval_batches]]
         ev2_chunks = make_local_chunks(tok, args.local_eval_files, set(), args.eval_ood_len, shuffle=False)
         eval_2k = [torch.tensor([c], dtype=torch.long) for c in ev2_chunks[: max(args.eval_batches // 2, 1)]]
-        cal_batches = [torch.tensor([c], dtype=torch.long) for c in tr_chunks[:16]]
+        cal_batches = [torch.tensor([c], dtype=torch.long) for c in cal_pool[:16]]
     else:
-        stream = make_hf_stream(tok, args.dataset, args.dataset_config, args.seq_len, args.batch_size)
-        eval_1k = [next(stream) for _ in range(args.eval_batches)]
+        hf_tok_iter = iter_hf_tokens(tok, args.dataset, args.dataset_config)
+        eval_1k = take_token_batches(hf_tok_iter, args.seq_len, 1, args.eval_batches)
         if args.eval_ood_len > args.seq_len:
-            n_cat = math.ceil(args.eval_ood_len / args.seq_len)
-            eval_2k = [
-                torch.cat([next(stream)[:1] for _ in range(n_cat)], dim=1)[:, : args.eval_ood_len]
-                for _ in range(max(args.eval_batches // 2, 1))
-            ]
-        cal_batches = [next(stream) for _ in range(12)]
+            eval_2k = take_token_batches(hf_tok_iter, args.eval_ood_len, 1, max(args.eval_batches // 2, 1))
+        cal_batches = take_token_batches(hf_tok_iter, s3_seq_len, 1, 12)
+        s1_skip_toks = s1_start * args.batch_size * args.seq_len
+        if s1_skip_toks > 0:
+            deque(itertools.islice(hf_tok_iter, s1_skip_toks), maxlen=0)
+        s3_skip_toks = s3_start * args.grad_accum * args.batch_size * s3_seq_len
+        stream_s1 = stream_token_batches(hf_tok_iter, args.seq_len, args.batch_size)
+        stream_s3 = stream_token_batches(hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3_skip_toks)
+
+    if args.niah_mix_prob > 0.0:
+        min_dist = args.local_window + 16
+        stream_s1 = mix_synthetic_retrieval(stream_s1, tok, args.niah_mix_prob, min_distance=min_dist, seed=101 + s1_start)
+        stream_s3 = mix_synthetic_retrieval(stream_s3, tok, args.niah_mix_prob, min_distance=min_dist, seed=202 + s3_start)
 
     # Step-0 exact all_kv verification (teacher vs frozen backbone)
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
@@ -266,7 +454,7 @@ def main() -> None:
             for b in range(sample.size(0))
         ) / max(sample.size(0), 1)
         del t_logits, s_logits, diff
-    print(f"Step-0 all_kv vs teacher: max={step0_max:.5f} mean={step0_mean:.5f} kl={step0_kl:.6f} argmax={100*step0_argmax:.2f}%")
+    print(f"Step-0 all_kv vs teacher: max={step0_max:.5f} mean={step0_mean:.5f} kl={step0_kl:.6f} argmax={100*step0_argmax:.2f}%", flush=True)
     if dtype == torch.bfloat16:
         assert step0_kl < 0.01 and step0_mean < 0.15 and step0_argmax >= 0.95
     else:
@@ -278,45 +466,114 @@ def main() -> None:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
+    def _save_ckpt(stage_name: str, s1_done: int, s3_done: int) -> None:
+        export_side_adapter(student, out_dir, weight_dtype=torch.float32, base_model_id=args.model)
+        _atomic_write_json(
+            state_file,
+            {
+                "teacher_model": args.model,
+                "stage": stage_name,
+                "stage1_step": s1_done,
+                "stage3_step": s3_done,
+                "seq_len": args.seq_len,
+                "stage3_seq_len": s3_seq_len,
+                "niah_mix_prob": args.niah_mix_prob,
+                "kv_budget": args.kv_budget,
+                "batch_size": args.batch_size,
+                "grad_accum": args.grad_accum,
+            },
+        )
+
     t0 = time.perf_counter()
     try:
-        m1 = stage1_block_exit_transfer(student, stream, lr=args.stage1_lr, max_steps=args.stage1_steps, amp_dtype=dtype)
-        print(f"[Stage 1] steps={m1.steps} ({time.perf_counter()-t0:.1f}s) loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}")
+        def _on_s1_step(step: int, _loss: float) -> None:
+            if args.save_every > 0 and (step % args.save_every == 0 or step == args.stage1_steps):
+                _save_ckpt("stage1", step, s3_start)
+
+        m1 = stage1_block_exit_transfer(
+            student,
+            stream_s1,
+            lr=args.stage1_lr,
+            max_steps=args.stage1_steps,
+            amp_dtype=dtype,
+            start_step=s1_start,
+            log_every=args.log_every,
+            on_step_end=_on_s1_step,
+        )
+        print(f"[Stage 1] steps={m1.steps} (T={args.seq_len}, {time.perf_counter()-t0:.1f}s) loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}", flush=True)
+
+        if args.grad_checkpointing:
+            student.set_gradient_checkpointing(True)
+
+        def _on_s3_step(step: int, _loss: float) -> None:
+            if args.save_every > 0 and (step % args.save_every == 0 or step == args.stage3_steps):
+                _save_ckpt("stage3", args.stage1_steps, step)
 
         t3 = time.perf_counter()
         m3 = stage3_block_exit_kl_recovery(
-            student, stream, teacher=None, lr=args.stage3_lr,
-            max_steps=args.stage3_steps, grad_accum=args.grad_accum, amp_dtype=dtype,
+            student,
+            stream_s3,
+            teacher=None,
+            lr=args.stage3_lr,
+            max_steps=args.stage3_steps,
+            grad_accum=args.grad_accum,
+            amp_dtype=dtype,
+            start_step=s3_start,
+            log_every=args.log_every,
+            on_step_end=_on_s3_step,
         )
-        print(f"[Stage 3] steps={m3.steps}x{args.grad_accum} ({time.perf_counter()-t3:.1f}s) teacher_kl {m3.start_loss:.4f} -> {m3.end_loss:.4f}")
+        print(
+            f"[Stage 3] steps={m3.steps}x{args.grad_accum} (T={s3_seq_len}, ckpt={args.grad_checkpointing}, "
+            f"{time.perf_counter()-t3:.1f}s) teacher_kl {m3.start_loss:.4f} -> {m3.end_loss:.4f}",
+            flush=True,
+        )
     finally:
-        if hasattr(stream, "close"):
-            stream.close()
+        student.set_gradient_checkpointing(False)
+        if hf_tok_iter is not None and hasattr(hf_tok_iter, "close"):
+            hf_tok_iter.close()
 
     peak_train_gib = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3) if device.type == "cuda" else 0.0
     if device.type == "cuda":
-        print(f"[VRAM] peak training allocated = {peak_train_gib:.2f} GiB")
+        print(f"[VRAM] peak training allocated = {peak_train_gib:.2f} GiB", flush=True)
 
     realized_cal = calibrate_block_exit_thresholds(
         student, cal_batches, target_global_kv_budget=args.kv_budget, amp_dtype=dtype
     )
-    print(f"[Calibrate] streaming threshold target={100*args.kv_budget:.1f}% -> in_sample_quantile={100*realized_cal:.2f}%")
+    print(f"[Calibrate] streaming threshold target={100*args.kv_budget:.1f}% -> in_sample_quantile={100*realized_cal:.2f}%", flush=True)
 
-    # Export tiny side-adapter immediately
-    out_path = export_side_adapter(student, args.out_dir, weight_dtype=dtype, base_model_id=args.model)
+    # Export final compact BF16 side-adapter + mark train_state done
+    out_path = export_side_adapter(student, out_dir, weight_dtype=dtype, base_model_id=args.model)
+    _atomic_write_json(
+        state_file,
+        {
+            "teacher_model": args.model,
+            "stage": "done",
+            "stage1_step": args.stage1_steps,
+            "stage3_step": args.stage3_steps,
+            "seq_len": args.seq_len,
+            "stage3_seq_len": s3_seq_len,
+            "niah_mix_prob": args.niah_mix_prob,
+            "kv_budget": args.kv_budget,
+            "batch_size": args.batch_size,
+            "grad_accum": args.grad_accum,
+        },
+    )
     ad_file = out_path / "ark_gdn_adapter.safetensors"
     ad_mib = ad_file.stat().st_size / (1024.0 ** 2) if ad_file.exists() else 0.0
-    print(f"Exported side-adapter to {out_path} ({ad_mib:.2f} MiB)")
+    print(f"Exported side-adapter to {out_path} ({ad_mib:.2f} MiB)", flush=True)
 
     # Reload HF teacher on device for direct teacher baseline comparison
     teacher.to(device).eval()
 
-    # Held-out PPL evaluation (1K + OOD 2K)
     results: dict = {
         "teacher_model": args.model,
         "adapter_params": n_adapt,
         "adapter_file_mib": round(ad_mib, 2),
         "peak_train_vram_gib": round(peak_train_gib, 2),
+        "seq_len": args.seq_len,
+        "stage3_seq_len": s3_seq_len,
+        "grad_checkpointing": args.grad_checkpointing,
+        "niah_mix_prob": args.niah_mix_prob,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,
@@ -324,6 +581,8 @@ def main() -> None:
         "ppl_1k": {},
         "ppl_2k": {},
     }
+    if s1_start > 0 or s3_start > 0:
+        results["resumed_from"] = {"stage1_step": s1_start, "stage3_step": s3_start}
 
     eval_modes = [
         ("teacher", True, {}),
@@ -332,7 +591,7 @@ def main() -> None:
         ("ark_gdn_topk", False, {"routing_policy": "topk", "global_kv_budget": args.kv_budget, "force_routing": "learned"}),
         ("ark_gdn_stream", False, {"routing_policy": "threshold", "force_routing": "learned"}),
     ]
-    print("\n=== HELD-OUT EVALUATION ===")
+    print("\n=== HELD-OUT EVALUATION ===", flush=True)
     for name, is_t, kw in eval_modes:
         p1 = eval_ppl(teacher if is_t else student, eval_1k, device, dtype, **kw)
         results["ppl_1k"][name] = round(p1, 3)
@@ -341,30 +600,60 @@ def main() -> None:
             p2 = eval_ppl(teacher if is_t else student, eval_2k, device, dtype, **kw)
             results["ppl_2k"][name] = round(p2, 3)
             p2_str = f"{p2:6.3f}"
-        print(f"  {name:18s}: PPL@{args.seq_len}={p1:6.3f} | PPL@{args.eval_ood_len}={p2_str}")
+        print(f"  {name:18s}: PPL@{args.seq_len}={p1:6.3f} | PPL@{args.eval_ood_len}={p2_str}", flush=True)
 
-    # Optional clean streaming 2K NIAH evaluation (backed by real BlockExitArkCache!)
+    p1_15 = eval_ppl(student, eval_1k, device, dtype, routing_policy="topk", global_kv_budget=0.15, force_routing="learned")
+    p2_15 = eval_ppl(student, eval_2k, device, dtype, routing_policy="topk", global_kv_budget=0.15, force_routing="learned") if eval_2k else None
+    results["elastic_15pct"] = {
+        "ppl_1k": round(p1_15, 3),
+        "ppl_2k": round(p2_15, 3) if p2_15 is not None else None,
+    }
+    print(
+        f"  {'ark_gdn_elastic15':18s}: PPL@{args.seq_len}={p1_15:6.3f}"
+        + (f" | PPL@{args.eval_ood_len}={p2_15:6.3f}" if p2_15 is not None else ""),
+        flush=True,
+    )
+
+    # Optional clean multi-length streaming NIAH evaluation (backed by real BlockExitArkCache)
     if args.niah_haystack_glob:
         hay_paths = []
         for pat in args.niah_haystack_glob:
             hay_paths.extend(sorted(glob.glob(pat, recursive=True)))
         hay_txt = "\n\n".join(Path(p).read_text(errors="ignore") for p in hay_paths if Path(p).is_file())
         filler_toks = tok.encode(hay_txt, add_special_tokens=False)
-        results["niah_2k"] = {}
-        print("\n=== STREAMING 2K NIAH (backed by real BlockExitArkCache) ===")
-        for name, is_t, kw in eval_modes:
-            h, n = eval_streaming_niah(teacher if is_t else student, tok, filler_toks, device, dtype, is_teacher=is_t, **kw)
-            results["niah_2k"][name] = f"{h}/{n}"
-            print(f"  {name:18s}: {h}/{n}")
-        # Also test elastic 15% budget using the SAME adapter!
-        h15, n15 = eval_streaming_niah(
-            student, tok, filler_toks, device, dtype,
-            routing_policy="topk", global_kv_budget=0.15, force_routing="learned",
-        )
-        p1_15 = eval_ppl(student, eval_1k, device, dtype, routing_policy="topk", global_kv_budget=0.15, force_routing="learned")
-        p2_15 = eval_ppl(student, eval_2k, device, dtype, routing_policy="topk", global_kv_budget=0.15, force_routing="learned") if eval_2k else None
-        results["elastic_15pct"] = {"ppl_1k": round(p1_15, 3), "ppl_2k": round(p2_15, 3) if p2_15 else None, "niah_2k": f"{h15}/{n15}"}
-        print(f"  {'ark_gdn_elastic15':18s}: {h15}/{n15} | PPL@{args.seq_len}={p1_15:6.3f}" + (f" | PPL@{args.eval_ood_len}={p2_15:6.3f}" if p2_15 else ""))
+        results["niah"] = {}
+        elastic_niah: dict[str, str] = {}
+        for ctx_len in args.niah_lengths:
+            key = str(ctx_len)
+            results["niah"][key] = {}
+            print(f"\n=== STREAMING {ctx_len}-TOK NIAH (backed by real BlockExitArkCache) ===", flush=True)
+            for name, is_t, kw in eval_modes:
+                h, n = eval_streaming_niah(
+                    teacher if is_t else student,
+                    tok,
+                    filler_toks,
+                    device,
+                    dtype,
+                    ctx_tokens=ctx_len,
+                    is_teacher=is_t,
+                    **kw,
+                )
+                results["niah"][key][name] = f"{h}/{n}"
+                print(f"  {name:18s}: {h}/{n}", flush=True)
+            h15, n15 = eval_streaming_niah(
+                student,
+                tok,
+                filler_toks,
+                device,
+                dtype,
+                ctx_tokens=ctx_len,
+                routing_policy="topk",
+                global_kv_budget=0.15,
+                force_routing="learned",
+            )
+            elastic_niah[key] = f"{h15}/{n15}"
+            print(f"  {'ark_gdn_elastic15':18s}: {h15}/{n15}", flush=True)
+        results["elastic_15pct"]["niah"] = elastic_niah
 
     # Measure real BlockExitArkCache memory stats on an eval sequence
     sample_mem = (eval_2k[0] if eval_2k else eval_1k[0])[:1].to(device)
@@ -373,11 +662,12 @@ def main() -> None:
         student(sample_mem, cache=cache, routing_policy="threshold", force_routing="learned")
     mstats = cache.memory_stats()
     results["block_exit_cache_stats"] = mstats
-    (out_path / "side_adapter_report.json").write_text(json.dumps(results, indent=2) + "\n")
+    _atomic_write_json(out_path / "side_adapter_report.json", results)
     print(
         f"\nBlockExitArkCache (T={int(mstats['seq_len'])}, B=1): "
         f"{mstats['total_allocated_mib']:.2f} MiB vs dense {mstats['dense_kv_mib']:.2f} MiB "
-        f"({mstats['vram_savings_x']:.2f}x, global_retained={100*mstats['global_retained_fraction']:.1f}%)"
+        f"({mstats['vram_savings_x']:.2f}x, global_retained={100*mstats['global_retained_fraction']:.1f}%)",
+        flush=True,
     )
 
 

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 import torch
 import torch.nn as nn
@@ -610,6 +613,9 @@ def stage1_block_exit_transfer(
     lr: float = 4e-3,
     max_steps: int = 200,
     amp_dtype: torch.dtype | None = None,
+    start_step: int = 0,
+    log_every: int = 0,
+    on_step_end: Callable[[int, float], None] | None = None,
 ) -> DistillStageMetrics:
     """Stage 1: O(1)-layer-VRAM parallel per-layer distillation of the Block-Exit Ark-GDN side-adapter.
 
@@ -618,6 +624,12 @@ def stage1_block_exit_transfer(
       2. Complementary W-delayed signed-V GDN against exact teacher dropped-set output `O_D(t)`.
       3. Exact partition-ratio merge gate against full teacher attention output `O_full(t)`.
     """
+    cfg = student.config
+    if start_step >= max_steps:
+        return DistillStageMetrics(
+            "stage1_block_exit_transfer", 0, 0.0, 0.0, realized_kv_fraction=cfg.target_global_kv_budget
+        )
+
     student.freeze_backbone()
     # router_threshold is calibrated directly via quantiles, not gradient descent
     train_params = [p for n, p in student.named_parameters() if p.requires_grad and not n.endswith("router_threshold")]
@@ -626,7 +638,6 @@ def stage1_block_exit_transfer(
 
     device = next(student.parameters()).device
     use_amp = amp_dtype is not None and device.type == "cuda"
-    cfg = student.config
     L = len(student.layers)
     H_q, H_kv, G, D = cfg.num_heads, cfg.num_kv_heads, cfg.num_kv_groups, cfg.head_dim
     S, W, B_span = cfg.sink_tokens, cfg.local_window, cfg.block_span
@@ -635,10 +646,9 @@ def stage1_block_exit_transfer(
     first_loss = 0.0
     last_loss = 0.0
     steps = 0
+    t_start = time.perf_counter()
 
-    for input_ids in batches:
-        if steps >= max_steps:
-            break
+    for input_ids in itertools.islice(batches, max_steps - start_step):
         input_ids = input_ids.to(device)
         B, T = input_ids.shape
         if T <= S + W:
@@ -809,6 +819,14 @@ def stage1_block_exit_transfer(
             first_loss = step_loss
         last_loss = step_loss
         steps += 1
+        global_step = start_step + steps
+        if log_every > 0 and (global_step % log_every == 0 or global_step == max_steps):
+            print(
+                f"  [Stage 1] step {global_step}/{max_steps} | loss={step_loss:.4f} | {time.perf_counter() - t_start:.1f}s",
+                flush=True,
+            )
+        if on_step_end is not None:
+            on_step_end(global_step, step_loss)
 
     student.zero_grad(set_to_none=True)
     return DistillStageMetrics(
@@ -825,12 +843,24 @@ def stage3_block_exit_kl_recovery(
     max_steps: int = 60,
     grad_accum: int = 4,
     amp_dtype: torch.dtype | None = None,
+    start_step: int = 0,
+    log_every: int = 0,
+    on_step_end: Callable[[int, float], None] | None = None,
 ) -> DistillStageMetrics:
     """Stage 3: Pure-KL end-to-end recovery of ONLY the GDN + merge-gate side-adapter (backbone 100% frozen).
 
     Uses cosine LR decay, gradient accumulation, and pure teacher KL (`labels=None`) so the student
     recovers the teacher's exact distribution without domain-shift forgetting on NIAH or general QA.
     """
+    if start_step >= max_steps:
+        return DistillStageMetrics(
+            "stage3_block_exit_kl_recovery",
+            0,
+            0.0,
+            0.0,
+            realized_kv_fraction=student.config.target_global_kv_budget,
+        )
+
     student.freeze_backbone()
     # Freeze router weights during E2E KL (routing decisions are discrete); optimize GDN + merge gate only
     gdn_params: list[nn.Parameter] = []
@@ -852,8 +882,9 @@ def stage3_block_exit_kl_recovery(
     first_loss = 0.0
     last_loss = 0.0
     steps = 0
+    t_start = time.perf_counter()
 
-    for step in range(1, max_steps + 1):
+    for step in range(start_step + 1, max_steps + 1):
         lr_now = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(max_steps, 1))))
         for pg in opt.param_groups:
             pg["lr"] = lr_now
@@ -895,6 +926,13 @@ def stage3_block_exit_kl_recovery(
             first_loss = acc_kl
         last_loss = acc_kl
         steps += 1
+        if log_every > 0 and (step % log_every == 0 or step == max_steps):
+            print(
+                f"  [Stage 3] step {step}/{max_steps} | teacher_kl={acc_kl:.4f} | lr={lr_now:.2e} | {time.perf_counter() - t_start:.1f}s",
+                flush=True,
+            )
+        if on_step_end is not None:
+            on_step_end(step, acc_kl)
 
     student.zero_grad(set_to_none=True)
     return DistillStageMetrics(
@@ -1018,7 +1056,9 @@ def export_side_adapter(
     meta["m3tis_adapter_version"] = 1
     if base_model_id is not None:
         meta["base_model_id"] = base_model_id
-    (out_path / "adapter_config.json").write_text(json.dumps(meta, indent=2) + "\n")
+    cfg_tmp = out_path / "adapter_config.json.tmp"
+    cfg_tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    os.replace(cfg_tmp, out_path / "adapter_config.json")
 
     fp32_keep = ("A_log", "dt_bias", "raw_mass_scale", "router_threshold", "router_stat_weights", "gdn_scale")
     raw_state = model.adapter_state_dict()
@@ -1029,9 +1069,13 @@ def export_side_adapter(
     try:
         from safetensors.torch import save_file
 
-        save_file(state, str(out_path / "ark_gdn_adapter.safetensors"))
+        w_tmp = out_path / "ark_gdn_adapter.safetensors.tmp"
+        save_file(state, str(w_tmp))
+        os.replace(w_tmp, out_path / "ark_gdn_adapter.safetensors")
     except ImportError:
-        torch.save(state, out_path / "ark_gdn_adapter.pt")
+        w_tmp = out_path / "ark_gdn_adapter.pt.tmp"
+        torch.save(state, w_tmp)
+        os.replace(w_tmp, out_path / "ark_gdn_adapter.pt")
     return out_path
 
 

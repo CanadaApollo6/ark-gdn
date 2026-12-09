@@ -39,6 +39,7 @@ from typing import Literal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from ark_gdn.cache import PagedLayerKV
 from ark_gdn.gdn_branch import gdn_decode_step, gdn_prefill
@@ -1072,6 +1073,10 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
+        self.gradient_checkpointing: bool = False
+
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        self.gradient_checkpointing = bool(enabled)
 
     def freeze_backbone(self) -> list[nn.Parameter]:
         """Freeze 100% of pretrained backbone weights; return ONLY trainable side-adapter parameters."""
@@ -1120,15 +1125,30 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         force_routing: BlockExitForceRouting = "learned",
     ) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
+        use_ckpt = self.training and self.gradient_checkpointing and cache is None and torch.is_grad_enabled()
         for blk in self.layers:
-            x = blk(
-                x,
-                rotary=self.rotary,
-                cache=cache,
-                routing_policy=routing_policy,
-                global_kv_budget=global_kv_budget,
-                force_routing=force_routing,
-            )
+            if use_ckpt:
+                x = _grad_checkpoint(
+                    lambda h, _blk=blk: _blk(
+                        h,
+                        rotary=self.rotary,
+                        cache=None,
+                        routing_policy=routing_policy,
+                        global_kv_budget=global_kv_budget,
+                        force_routing=force_routing,
+                    ),
+                    x,
+                    use_reentrant=False,
+                )
+            else:
+                x = blk(
+                    x,
+                    rotary=self.rotary,
+                    cache=cache,
+                    routing_policy=routing_policy,
+                    global_kv_budget=global_kv_budget,
+                    force_routing=force_routing,
+                )
         if cache is not None:
             cache.seq_len += input_ids.shape[1]
         return self.lm_head(self.norm(x))
