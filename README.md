@@ -10,13 +10,13 @@ Gated DeltaNet uses a signed Householder overwrite step `S_t = exp(g_t) S_{t-1} 
 
 ### 1. Block-Exit Ark-GDN frozen-backbone side-adapter (Path B v2, recommended for pretrained models)
 
-`src/ark_gdn/block_exit.py` converts pretrained RoPE Transformers (Llama, Qwen2, and Qwen3) while keeping 100% of base weights (`embed_tokens`, norms, `Q/K/V/O`, MLPs, and `lm_head`) frozen in BF16. Only a ~1% to 2% side-adapter (`23.48 MiB` on `Qwen/Qwen3-0.6B`, `34.42 MiB` on `Qwen/Qwen3-1.7B`) is trained and exported:
+`src/ark_gdn/block_exit.py` converts pretrained RoPE Transformers (Llama, Qwen2, Qwen3, and Gemma 3 text or multimodal backbones) while keeping 100% of base weights (`embed_tokens`, norms, `Q/K/V/O`, MLPs, and `lm_head`) frozen in BF16. Only a tiny side-adapter (`23.48 MiB` / `2.01%` on `Qwen/Qwen3-0.6B`, `34.42 MiB` / `1.03%` on `Qwen/Qwen3-1.7B`, `63.40 MiB` / `0.81%` on `Qwen/Qwen3-4B`, `2.19 MiB` / `0.11%` on `unsloth/gemma-3-1b-pt`, and `6.64 MiB` / `0.09%` on `unsloth/gemma-3-4b-pt`) is trained and exported:
 
-1. **Exact disjoint causal partition with FP32 prefill-to-decode parity.** At every position `t`, the exact RoPE softmax set `E(t)` is the union of `S = 4` sink tokens, a `W = 64` local sliding ring (computed in `O(T * (S + W))` memory with zero `O(T^2)` allocation), and promoted global blocks `{j <= t - W : keep[block(j)]}` stored in `PagedLayerKV`. Prefill-to-decode parity is exact in FP32 (`~1e-6` max error; tested to `< 1e-4`) and approximate in BF16 because hard-threshold block decisions can flip on near-threshold blocks under BF16 rounding.
+1. **Exact disjoint causal partition with FP32 prefill-to-decode parity.** At every position `t`, the exact RoPE softmax set `E(t)` is the union of `S = 4` sink tokens, a `W = 64` local sliding ring (computed in `O(T * (S + W))` memory with zero `O(T^2)` allocation), and promoted global blocks `{j <= t - W : keep[block(j)]}` stored in `PagedLayerKV`. Prefill-to-decode parity is exact in FP32 (`~1e-6` max error; tested to `< 1e-4`) and approximate in BF16 because hard-threshold block decisions can flip on near-threshold blocks under BF16 rounding. For hybrid sliding/global backbones such as Gemma 3, native sliding layers stay frozen in `O(1)` sliding-window ring buffers with zero adapter parameters, and side-adapters attach only to global full-attention layers.
 2. **Causal block-exit router (`block_span = 16`, `W_obs = W - block_span = 48`).** Because `W_obs = W - block_span`, every token in a 16-token block completes its local observation window `[j + 4, j + W_obs)` strictly before the block's first token exits the `W`-token local ring. Each block is scored causally from `O(D)` non-RoPE key novelty `1 - cos(k_j, running_mean(k_{<j}))`, realized local window reuse `win_mid`, `log(||v_j||_2)`, and a bounded `0.4 * tanh(router_proj(x_j))` residual, pooled by top-2 mean and causally running-z-scored (`z_blk`) so streaming thresholds hold steady across domains and context lengths.
 3. **Complementary `W`-delayed signed-V GDN.** Evicted tokens `D(t) = {S <= j <= t - W : ~keep[block(j)]}` enter a `W`-delayed shared-state GDN (`H_kv` states) with signed values (no `SiLU`), zero-initialized low-rank `q/k/v` adapters (`64/64/32`), and learnable per-channel output scale initialized to `sqrt(head_dim)`.
 4. **Decayed effective count merge gate.** Exact attention `(O_E, log Z_E)` and GDN output `O_gdn` merge via `w_E(t) = sigmoid(ms * (log Z_E(t) - log1p(d_eff(t)) - s_gdn(x_t)))` when `d_eff(t) > 1e-6`, else `1.0`, where `d_eff(t) = exp(g_{t-W}) * d_eff(t - 1) + 1[t - W in D]` tracks the effective decayed token count alive inside the GDN state so the gate does not drift with unbounded sequence length.
-5. **Two-stage frozen-backbone distillation and tiny sidecar export.** Stage 1 trains the router against oracle peak attention (`max_t P(t, j)`) and fits the complementary GDN to exact evicted attention `O_D` in `O(1)`-layer VRAM. Stage 3 runs pure teacher-KL recovery (`labels=None`) over only the GDN and merge-gate parameters while parking the HF teacher on CPU (`student(..., force_routing="all_kv")` is exact on the frozen backbone). `export_side_adapter` writes `ark_gdn_adapter.safetensors` and `adapter_config.json` (`m3tis_adapter_version: 1`). The same exported file runs elastically at 10% or 15% global KV without retraining.
+5. **Two-stage frozen-backbone distillation and tiny sidecar export.** Stage 1 trains the router against oracle peak attention (`max_t P(t, j)`) and fits the complementary GDN to exact evicted attention `O_D` in `O(1)`-layer VRAM. Stage 3 runs pure teacher-KL recovery (`labels=None`) over only the GDN and merge-gate parameters while staging only one backbone on GPU at a time (`student(..., force_routing="all_kv")` reproduces the teacher on the frozen backbone). `BlockExitArkGDNForCausalLM.generate()` projects `lm_head` only on the last prompt token (`last_only=True`) to avoid allocating `[B, T, V]` prompt logits during long-context generation. For BOS-pretrained tokenizers (such as Gemma 3), `scripts/distill_side_adapter.py` prepends `bos_token_id` consistently across training, calibration, perplexity, and streaming NIAH sequences. `export_side_adapter` writes `ark_gdn_adapter.safetensors` and `adapter_config.json` (`m3tis_adapter_version: 1`), and the same file runs elastically at 10% or 15% global KV without retraining.
 
 ### 2. From-scratch and full-model Ark-GDN (Path A and Path B v1)
 
@@ -26,7 +26,7 @@ Gated DeltaNet uses a signed Householder overwrite step `S_t = exp(g_t) S_{t-1} 
 2. **Symmetric branch normalization and length-invariant log-mean-exp gating.** Both branches pass through per-head `RMSNorm` (`exp_branch_norm`, `gdn_branch_norm`) when `use_output_norm=True`. The merge gate compares `lse_excess = lse_exp - log(max(|R(t)|, 1))` against a learned query-conditioned threshold `s_gdn`.
 3. **GDN-residual-weighted spike-aware KL router loss.** On `|Q|` sampled queries per sequence, the router minimizes `gdn_weight * KL(P_exp || r_tilde P_exp + (1 - r_tilde) P_bg)` where `P_bg = softmax(0.25 * logits)` shares the positional geometry (RoPE or FoX) of `P_exp`.
 4. **Portable Ampere, Ada, and Hopper kernels.** All Triton packed/paged kernels and `fla` GDN paths run on `sm_80`, `sm_86` (RTX 3090), `sm_89` (L4), and `sm_90` (H100).
-5. **Step-0 RoPE preservation.** Both `convert_hf_causal_lm` and `convert_hf_to_block_exit_adapter` keep standard unscaled RoPE and reject unsupported `rope_scaling` types. On `Qwen/Qwen3-0.6B` (`T = 1024`, `force_routing="all_kv"`), step-0 parity is `0.00138` max / `6e-6` mean / `100.0%` argmax in FP32, and `0.0524` mean / `0.00114` KL / `98.34%` argmax under BF16 autocast (close to the teacher's own FP32-vs-BF16 noise floor of `0.0398` mean / `0.00075` KL / `97.5% to 98.0%` argmax).
+5. **Step-0 RoPE preservation.** `convert_hf_causal_lm` keeps standard unscaled RoPE and rejects scaled RoPE; `convert_hf_to_block_exit_adapter` supports unscaled, split local/global, and linear-scaled RoPE (Llama, Qwen2, Qwen3, and Gemma 3) and rejects unsupported RoPE or logit softcapping. On `Qwen/Qwen3-0.6B` (`T = 1024`, `force_routing="all_kv"`), step-0 parity is `0.00138` max / `6e-6` mean / `100.0%` argmax in FP32, and `0.0524` mean / `0.00114` KL / `98.34%` argmax under BF16 autocast (close to the teacher's own FP32-vs-BF16 noise floor of `0.0398` mean / `0.00075` KL / `97.5% to 98.0%` argmax). In the saved BF16 FineWeb-Edu reports, step-0 `all_kv` parity is `kl = 0.000961` / `99.12%` argmax on `Qwen/Qwen3-4B`, `kl = 0.000570` / `98.83%` argmax on `unsloth/gemma-3-1b-pt`, and `kl = 0.000864` / `97.36%` argmax on `unsloth/gemma-3-4b-pt` (with ad hoc FP32 CPU checks on sample text measuring `0.000210` max at `T = 600 > 512` on 1B and `0.000000` max at `T = 128` on 4B).
 
 ## Repository layout
 
@@ -59,28 +59,74 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The 43-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, gradient checkpointing exact gradient parity, training callbacks and atomic checkpoint resume, API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config validation), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
+The 45-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, gradient checkpointing exact gradient parity, training callbacks and atomic checkpoint resume (including BOS-prefixed stream skipping), API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config and key validation, softcapping rejection), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `Gemma3ForCausalLM`, and `Gemma3ForConditionalGeneration` (5:1 sliding/global hybrid, `+1` RMSNorm, `sqrt(H)` embedding scaling, four layer norms, GeGLU, split local/global linear RoPE, and `last_only=True` prefill logits), `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
 
 ## Measured RTX 3090 results
 
-### Path B v2 FineWeb-Edu 4K scaling on `Qwen/Qwen3-1.7B`
+### Path B v2 FineWeb-Edu 4K scaling and retrieval-mix A/B (`Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`)
 
-Measured on one NVIDIA RTX 3090 (`sm_86`, `S = 4`, `W = 64`, `block_span = 16`, `kv_budget = 10%`, `stage1 = 400` steps at `T = 1024`, `stage3 = 250 x 4` grad-accum pure-KL steps at `T = 4096` with `--grad-checkpointing`, `niah_mix_prob = 0.0`, ~4.5M streaming `HuggingFaceFW/fineweb-edu` tokens, `34.42 MiB` / `1.03%` sidecar, `8.18 GiB` peak training VRAM, `38m42s` wall time including eval). Reproducible on any 24 GB GPU with `python scripts/distill_side_adapter.py --model Qwen/Qwen3-1.7B --seq-len 1024 --stage3-seq-len 4096 --grad-checkpointing --stage1-steps 400 --stage3-steps 250 --niah-haystack-glob 'src/ark_gdn/*.py' --niah-lengths 2000 4000 8000`.
+Measured on one NVIDIA RTX 3090 (`sm_86`, `S = 4`, `W = 64`, `block_span = 16`, `kv_budget = 10%`, `stage1 = 400` steps at `T = 1024`, `--grad-checkpointing`, streaming `HuggingFaceFW/fineweb-edu` `sample-10BT`). `Qwen3-1.7B` ran `stage3 = 250 x 4` steps at `T = 4096` (`34.42 MiB` / `1.03%` sidecar across `28/28` layers, `8.18 GiB` peak VRAM, `~38m` per arm). `Qwen3-4B` ran `stage3 = 180 x 4` steps at `T = 4096` (`63.40 MiB` / `0.81%` sidecar across `36/36` layers, `13.01 GiB` peak VRAM, `~56m` per arm). Reproducible on any 24 GB GPU with `python scripts/distill_side_adapter.py --model Qwen/Qwen3-4B --seq-len 1024 --stage3-seq-len 4096 --grad-checkpointing --stage1-steps 400 --stage3-steps 180 --niah-mix-prob 0.10 --niah-haystack-glob 'src/ark_gdn/*.py' --niah-lengths 2000 4000 8000` (replace `--model` and `--niah-mix-prob` for each arm).
 
-| Mode | Global KV | Held-out PPL@1024 | vs Teacher | Held-out PPL@2048 | vs Teacher | Sparse-KV gap removed (1K / 2K) | 2K NIAH | 4K NIAH | 8K NIAH |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `teacher` (untouched HF) | `100.0%` | `17.336` | `1.000x` | `17.417` | `1.000x` | n/a | `8/8` | `8/8` | `8/8` |
-| `window_only` (`S=4, W=64`) | `0.0%` | `20.550` | `1.185x` | `20.581` | `1.182x` | n/a | `0/8` | `0/8` | `0/8` |
-| `no_gdn_topk` (routed KV only) | `10.0%` | `19.365` | `1.117x` | `19.625` | `1.127x` | `0%` / `0%` | `3/8` | `5/8` | `2/8` |
-| `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `17.995` | `1.038x` | `17.658` | `1.014x` | `67.5%` / `89.1%` | `4/8` | `6/8` | `4/8` |
-| `ark_gdn_stream` (threshold + GDN) | `9.3%` | `17.924` | `1.034x` | `17.708` | `1.017x` | `71.0%` / `86.8%` | `4/8` | `5/8` | `5/8` |
-| `ark_gdn_elastic15` (same 34.4 MiB file) | `15.0%` | `17.830` | `1.028x` | `17.500` | `1.005x` | `75.7%` / `96.2%` | `6/8` | `7/8` | `5/8` |
+#### `Qwen/Qwen3-1.7B` (`34.42 MiB` / `1.03%`, `8.18 GiB` peak VRAM, `3.98x` cache savings at 2K)
 
-Key measured findings from the 4K FineWeb-Edu run:
+| Arm (`mix`) | Mode | Global KV | Held-out PPL@1024 | Held-out PPL@2048 (vs Teacher) | Sparse-KV gap removed (1K / 2K) | 2K / 4K / 8K NIAH (Total) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| baseline | `teacher` (untouched HF) | `100.0%` | `17.336` | `17.417` (`1.000x`) | n/a | `8/8, 8/8, 8/8` (`24/24`) |
+| baseline | `window_only` (`S=4, W=64`) | `0.0%` | `20.550` | `20.581` (`1.182x`) | n/a | `0/8, 0/8, 0/8` (`0/24`) |
+| `0.0` | `no_gdn_topk` (routed KV only) | `10.0%` | `19.365` | `19.625` (`1.127x`) | `0.0%` / `0.0%` | `3/8, 5/8, 2/8` (`10/24`) |
+| `0.0` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `17.995` | `17.658` (`1.014x`) | `67.5%` / `89.1%` | `4/8, 6/8, 4/8` (`14/24`) |
+| `0.0` | `ark_gdn_stream` (threshold + GDN) | `9.3%` | `17.924` | `17.708` (`1.017x`) | `71.0%` / `86.8%` | `4/8, 5/8, 5/8` (`14/24`) |
+| `0.0` | `ark_gdn_elastic15` (same 34.4 MiB file) | `15.0%` | `17.830` | `17.500` (`1.005x`) | `75.7%` / `96.2%` | `6/8, 7/8, 5/8` (`18/24`) |
+| `0.10` | `no_gdn_topk` (routed KV only) | `10.0%` | `19.357` | `19.637` (`1.127x`) | `0.0%` / `0.0%` | `3/8, 5/8, 4/8` (`12/24`) |
+| `0.10` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `18.048` | `17.714` (`1.017x`) | `64.8%` / `86.6%` | `5/8, 7/8, 5/8` (`17/24`) |
+| `0.10` | `ark_gdn_stream` (threshold + GDN) | `9.1%` | `17.978` | `17.745` (`1.019x`) | `68.2%` / `85.2%` | `4/8, 7/8, 4/8` (`15/24`) |
+| `0.10` | `ark_gdn_elastic15` (same 34.4 MiB file) | `15.0%` | `17.913` | `17.617` (`1.011x`) | `71.4%` / `91.0%` | `6/8, 7/8, 6/8` (`19/24`) |
 
-- **Near-teacher perplexity at 9% to 15% global KV.** Complementary signed-V GDN removes `89.1%` of the sparse-KV PPL gap at 2K (`19.625` to `17.658`, `1.014x` teacher) in `topk` mode and `86.8%` (`17.708`, `1.017x` teacher) in true streaming threshold mode (`9.3%` global KV). Raising the runtime budget of the same `34.42 MiB` file to `15%` reaches `17.500` (`1.005x` teacher, `+0.083` PPL, `96.2%` of the gap removed).
-- **GDN improves multi-length streaming NIAH without synthetic retrieval training.** With `niah_mix_prob = 0.0`, `ark_gdn_topk` and `ark_gdn_stream` both beat `no_gdn_topk` at every evaluated length (`14/24` vs `10/24` across 2K, 4K, and OOD 8K; `ark_gdn_stream` scores `5/8` vs `2/8` at 8K), and elastic `15%` reaches `18/24` (`7/8` at 4K).
-- **Single-GPU 4K training footprint.** With `--grad-checkpointing` and CPU teacher offload, 4K Stage 3 on `Qwen/Qwen3-1.7B` peaks at `8.18 GiB` allocated VRAM on one RTX 3090.
+#### `Qwen/Qwen3-4B` (`63.40 MiB` / `0.81%`, `13.01 GiB` peak VRAM, `3.89x` cache savings at 2K)
+
+| Arm (`mix`) | Mode | Global KV | Held-out PPL@1024 | Held-out PPL@2048 (vs Teacher) | Sparse-KV gap removed (1K / 2K) | 2K / 4K / 8K NIAH (Total) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| baseline | `teacher` (untouched HF) | `100.0%` | `14.661` | `14.170` (`1.000x`) | n/a | `8/8, 8/8, 8/8` (`24/24`) |
+| baseline | `window_only` (`S=4, W=64`) | `0.0%` | `17.340` | `16.792` (`1.185x`) | n/a | `0/8, 0/8, 0/8` (`0/24`) |
+| `0.0` | `no_gdn_topk` (routed KV only) | `10.0%` | `16.519` | `16.033` (`1.131x`) | `0.0%` / `0.0%` | `4/8, 6/8, 6/8` (`16/24`) |
+| `0.0` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `15.083` | `14.453` (`1.020x`) | `77.3%` / `84.8%` | `3/8, 6/8, 6/8` (`15/24`) |
+| `0.0` | `ark_gdn_stream` (threshold + GDN) | `10.1%` | `15.034` | `14.447` (`1.020x`) | `79.9%` / `85.1%` | `4/8, 6/8, 6/8` (`16/24`) |
+| `0.0` | `ark_gdn_elastic15` (same 63.4 MiB file) | `15.0%` | `14.945` | `14.390` (`1.016x`) | `84.7%` / `88.2%` | `6/8, 8/8, 8/8` (`22/24`) |
+| `0.10` | `no_gdn_topk` (routed KV only) | `10.0%` | `16.526` | `16.052` (`1.133x`) | `0.0%` / `0.0%` | `3/8, 7/8, 5/8` (`15/24`) |
+| `0.10` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `15.012` | `14.334` (`1.012x`) | `81.2%` / `91.3%` | `4/8, 6/8, 7/8` (`17/24`) |
+| `0.10` | `ark_gdn_stream` (threshold + GDN) | `10.2%` | `14.988` | `14.343` (`1.012x`) | `82.5%` / `90.8%` | `5/8, 5/8, 7/8` (`17/24`) |
+| `0.10` | `ark_gdn_elastic15` (same 63.4 MiB file) | `15.0%` | `14.886` | `14.230` (`1.004x`) | `87.9%` / `96.8%` | `6/8, 7/8, 8/8` (`21/24`) |
+
+Measured findings across `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`:
+
+- **Scaling shrinks the sidecar and improves retrieval; PPL gap removal improves with scale at `mix = 0.10`.** Moving from `1.7B` to `4B` reduces relative sidecar size (`1.03%` to `0.81%`). At matched `mix = 0.0`, elastic `15%` NIAH rises from `18/24` to `22/24` (`91.7%`, scoring `8/8` at both 4K and OOD 8K with zero synthetic retrieval training), while streaming 2K sparse-KV PPL gap removal is `86.8%` (`1.017x`) on `1.7B` and `85.1%` (`1.020x`) on `4B`. At matched `mix = 0.10`, streaming 2K gap removal improves from `85.2%` (`1.019x`) on `1.7B` to `90.8%` (`1.012x`) on `4B`, and `8K` streaming NIAH rises from `4/8` to `7/8`.
+- **Disjoint synthetic retrieval mixing (`--niah-mix-prob 0.10`) improves 10% KV NIAH on both scales.** On `1.7B`, `0.10` mixing raises `ark_gdn_topk` from `14/24` to `17/24`, `ark_gdn_stream` at 4K from `5/8` to `7/8`, and `elastic15` to `19/24` at a `+0.037` streaming `PPL@2048` cost. On `4B`, `0.10` mixing improves both metrics: `ark_gdn_stream` rises to `17/24` (`7/8` at OOD 8K) and tightens streaming `PPL@2048` from `14.447` to `14.343`, while `elastic15` reaches `14.230` (`1.004x` teacher, `+0.060` PPL, `96.8%` gap removed) and `8/8` at 8K.
+- **Single-GPU 4K training footprint.** With `--grad-checkpointing` and single-backbone GPU staging, 4K Stage 3 peaks at `8.18 GiB` on `Qwen3-1.7B` and `13.01 GiB` on `Qwen3-4B` on one RTX 3090.
+
+### Cross-family Path B v2 validation on Gemma 3 (`unsloth/gemma-3-1b-pt` and `unsloth/gemma-3-4b-pt`)
+
+Measured on one NVIDIA RTX 3090 (`sm_86`, `S = 4`, `W = 64`, `block_span = 16`, `kv_budget = 10%`, `stage1 = 400` at `T = 1024`, `stage3 = 200 x 4` for 1B and `150 x 4` for 4B at `T = 4096`, `--grad-checkpointing`, `--niah-mix-prob 0.10`, BOS-aligned `FineWeb-Edu` sequences). Gemma 3 uses 5:1 sliding/global attention (`W_slide = 512` on 1B, `1024` on 4B), `+1` `Gemma3RMSNorm`, `sqrt(H)` embedding scaling, four layer norms, GeGLU, `head_dim = 256`, and split local/global RoPE (linear `factor = 8.0` on 4B). Native sliding layers stay frozen and `O(1)`; side-adapters attach only to the `4/26` global layers on 1B (`2.19 MiB` / `0.11%`, `9.46 GiB` peak VRAM, `1.42x` cache savings at 2K, `13m32s`) and `5/34` global layers on 4B (`6.64 MiB` / `0.09%`, `15.40 GiB` peak VRAM, `1.20x` cache savings at 2K, `27m31s`).
+
+| Model (global channels) | Mode | Global KV (adapted layers) | Held-out PPL@1024 | Held-out PPL@2048 (vs Teacher) | Sparse-KV gap removed (1K / 2K) | 2K / 4K / 8K NIAH (Total) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| `gemma-3-1b-pt` (`4L x 1 KV = 4` MQA) | `teacher` (untouched HF) | `100.0%` | `12.115` | `11.727` (`1.000x`) | n/a | `8/8, 8/8, 8/8` (`24/24`) |
+| `gemma-3-1b-pt` (`2.19 MiB` / `0.11%`) | `window_only` (`S=4, W=64`) | `0.0%` | `13.263` | `12.731` (`1.086x`) | n/a | `0/8, 0/8, 0/8` (`0/24`) |
+| `gemma-3-1b-pt` | `no_gdn_topk` (routed KV only) | `10.0%` | `12.936` | `12.472` (`1.064x`) | `0.0%` / `0.0%` | `0/8, 0/8, 0/8` (`0/24`) |
+| `gemma-3-1b-pt` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `12.452` | `11.960` (`1.020x`) | `59.0%` / `68.7%` | `0/8, 0/8, 0/8` (`0/24`) |
+| `gemma-3-1b-pt` | `ark_gdn_stream` (threshold + GDN) | `8.6%` | `12.500` | `11.960` (`1.020x`) | `53.1%` / `68.7%` | `0/8, 0/8, 0/8` (`0/24`) |
+| `gemma-3-1b-pt` | `ark_gdn_elastic15` (same 2.19 MiB file) | `15.0%` | `12.421` | `11.937` (`1.018x`) | `62.7%` / `71.8%` | `0/8, 3/8, 2/8` (`5/24`) |
+| `gemma-3-4b-pt` (`5L x 4 KV = 20` GQA) | `teacher` (untouched HF) | `100.0%` | `9.304` | `8.697` (`1.000x`) | n/a | `8/8, 8/8, 8/8` (`24/24`) |
+| `gemma-3-4b-pt` (`6.64 MiB` / `0.09%`) | `window_only` (`S=4, W=64`) | `0.0%` | `9.785` | `9.201` (`1.058x`) | n/a | `0/8, 0/8, 0/8` (`0/24`) |
+| `gemma-3-4b-pt` | `no_gdn_topk` (routed KV only) | `10.0%` | `9.615` | `9.091` (`1.045x`) | `0.0%` / `0.0%` | `2/8, 2/8, 2/8` (`6/24`) |
+| `gemma-3-4b-pt` | `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `9.456` | `8.829` (`1.015x`) | `51.1%` / `66.5%` | `2/8, 1/8, 2/8` (`5/24`) |
+| `gemma-3-4b-pt` | `ark_gdn_stream` (threshold + GDN) | `10.6%` | `9.460` | `8.824` (`1.015x`) | `49.8%` / `67.8%` | `4/8, 1/8, 1/8` (`6/24`) |
+| `gemma-3-4b-pt` | `ark_gdn_elastic15` (same 6.64 MiB file) | `15.0%` | `9.438` | `8.825` (`1.015x`) | `56.9%` / `67.5%` | `3/8, 4/8, 3/8` (`10/24`) |
+
+Cross-family findings on Gemma 3:
+
+- **Perplexity recovery transfers directly across families.** Attaching a `0.09%` to `0.11%` Block-Exit Ark-GDN side-adapter only to Gemma 3's global layers removes `67.8%` to `68.7%` of the 2K sparse-KV perplexity gap in true streaming mode (`1.020x` teacher on 1B, `1.015x` teacher on 4B).
+- **Pre-hybridized models trade global head redundancy for lower NIAH at 10% global budget.** Unlike Qwen3 (`224` global KV routing channels on 1.7B, `288` on 4B), Gemma 3 already converted `85%` of its layers to sliding windows during pretraining, leaving `4` MQA channels on 1B (`0/24` at 10%, `5/24` at 15%) and `20` GQA channels on 4B (`4/8` at 2K streaming, `10/24` at 15%). Because `29/34` layers on 4B already cap at `1024` tokens, keeping a `15%` to `25%` global budget on the 5 global layers still uses only `~2%` to `4%` of equivalent all-global KV at long context.
+- **BOS alignment matters for BOS-pretrained models.** In the two saved `gemma-3-4b-pt` `mix = 0.10` runs (`runs/gemma3_4b_fineweb_s3_4096_mix10` without `<bos>` vs `runs/gemma3_4b_fineweb_s3_4096_bos_mix10` with `<bos>`), omitting `<bos>` at index 0 degrades teacher `PPL@2048` from `8.697` to `12.978` and leaves a train-eval mismatch against BOS-prefixed NIAH prompts. Prepending `bos_token_id` consistently across training, calibration, and eval reduced Stage 3 `teacher_kl` from `0.1739` to `0.0428` at start (`4.1x` lower) and from `0.1124` to `0.0413` at end (`2.7x` lower).
 
 ### Path B v2 quick 3-minute local smoke (`Qwen/Qwen3-0.6B` vs `Qwen/Qwen3-1.7B`)
 
@@ -106,7 +152,7 @@ Key measured findings from these two runs:
 - **Complementary signed-V GDN removes 42% to 67% of the sparse-KV PPL gap.** On `Qwen/Qwen3-1.7B`, adding the complementary GDN branch removes 67.2% of the gap at 1K (`5.337` to `4.373`, `-0.964`, `1.12x` teacher) and 60.4% at OOD 2K (`4.961` to `3.884`, `-1.077`, `1.22x` teacher), while improving 2K NIAH from `3/8` to `4/8`. On `Qwen/Qwen3-0.6B`, GDN removes 43.5% at 1K and 41.8% at OOD 2K (`5.654` to `4.737`, `-0.917`) while matching `no_gdn_topk` at `6/8` on 2K NIAH.
 - **Scaling improves both efficiency and quality.** Moving from `0.6B` to `1.7B` halves relative side-adapter size (`2.01%` to `1.03%`) and narrows the streaming PPL gap to teacher (`1.24x` to `1.12x` at 1K, `1.38x` to `1.23x` at OOD 2K).
 - **Single-GPU training footprint.** Offloading the HF teacher to CPU during training keeps peak VRAM at `8.34 GiB` (`0.6B`) and `11.28 GiB` (`1.7B`) without checkpointing at `T = 1024`. Enabling `--grad-checkpointing` drops `0.6B` peak VRAM to `3.91 GiB` even at `--stage3-seq-len 2048`.
-- **Next scaling experiments.** Testing `--niah-mix-prob 0.10` A/B runs on `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`, plus cross-family validation on Gemma models, are the next experiments before porting the fused `BlockExitArkGDN` decode kernel into M3TiS.
+- **Next step.** Port the fused `BlockExitArkGDN` decode kernel into M3TiS to capture the measured `2.5x` to `2.6x` kernel speedup and `7.5x` to `7.75x` 32K to 64K cache savings end-to-end on all-global `Qwen3` models (plus global-layer compression on hybrid `Gemma 3` models).
 
 ### BlockExitArkCache real VRAM and attention-kernel latency vs fair GQA dense KV
 
@@ -156,7 +202,7 @@ Measured observations and limits of this 3.1M smoke run:
 
 ## Colab workflow (Path A and Path B v2)
 
-1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, or `Qwen/Qwen3-4B` over streaming `HuggingFaceFW/fineweb-edu` with decoupled `--stage3-seq-len 2048` or `4096`, `--grad-checkpointing`, atomic Drive checkpointing (`--save-every`, `--resume`), optional disjoint synthetic retrieval mixing (`--niah-mix-prob`), and multi-length streaming NIAH (`--niah-lengths 2000 4000 8000`), exporting `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 1`) for M3TiS.
+1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-4B`, `unsloth/gemma-3-1b-pt`, or `unsloth/gemma-3-4b-pt` over streaming `HuggingFaceFW/fineweb-edu` with decoupled `--stage3-seq-len 4096`, `--grad-checkpointing`, atomic Drive checkpointing (`--save-every`, `--resume`), optional disjoint synthetic retrieval mixing (`--niah-mix-prob`), and multi-length streaming NIAH (`--niah-lengths 2000 4000 8000`), exporting `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 1`) for M3TiS.
 2. Open `notebooks/01_path_a_ark_gdn_colab.ipynb` on a Colab A100/H100 runtime to run the 3-seed multi-key bakeoff, VRAM benchmark, and 150M/400M FineWeb-Edu training (`B = 4 x grad-accum = 16` uses `~28 GiB` allocated / `~33 GiB` reserved with Qwen's 151K vocab, fitting a 40 GB A100).
 
 ## License

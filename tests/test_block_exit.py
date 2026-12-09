@@ -459,6 +459,21 @@ def test_distill_side_adapter_hf_stream_resume_skip_and_state_validation() -> No
     res_s3 = [next(s3_res) for _ in range(4)]
     assert all(torch.equal(a, b) for a, b in zip(full_s3[2:], res_s3))
 
+    # 1b. Verify BOS-prefixed stream skipping consumes (seq_len - 1) body tokens per sequence
+    tok_bos_full = iter(range(100, 10_000))
+    bos_s1 = mod.stream_token_batches(tok_bos_full, 4, 1, bos_token_id=2)
+    bos_s3 = mod.stream_token_batches(tok_bos_full, 6, 1, bos_token_id=2)
+    b_full_s1 = [next(bos_s1) for _ in range(2)]
+    b_full_s3 = [next(bos_s3) for _ in range(4)]
+    assert all(int(x[0, 0].item()) == 2 and x.shape == (1, 4) for x in b_full_s1)
+    assert all(int(x[0, 0].item()) == 2 and x.shape == (1, 6) for x in b_full_s3)
+
+    tok_bos_res = iter(range(100, 10_000))
+    deque(itertools.islice(tok_bos_res, 2 * 1 * 3), maxlen=0)
+    bos_s3_res = mod.stream_token_batches(tok_bos_res, 6, 1, skip_tokens=1 * 2 * 1 * 5, bos_token_id=2)
+    b_res_s3 = [next(bos_s3_res) for _ in range(2)]
+    assert all(torch.equal(a, b) for a, b in zip(b_full_s3[2:], b_res_s3))
+
     # 2. Resume state validation rejects changed niah_mix_prob / seq_len / stage3_seq_len / kv_budget / batch_size / grad_accum
     saved = {
         "teacher_model": "Qwen/Qwen3-1.7B",
@@ -487,3 +502,172 @@ def test_distill_side_adapter_hf_stream_resume_skip_and_state_validation() -> No
         kw.update(bad_kw)
         with pytest.raises(ValueError, match="mismatch"):
             mod._validate_resume_state(saved, **kw)
+
+
+def test_gemma3_hybrid_conversion_step0_parity_and_pipeline(tmp_path) -> None:
+    """Gemma 3 (5:1 sliding/global, +1 RMSNorm, sqrt(H) embed scale, 4 norms, GeGLU, split linear RoPE) parity & pipeline."""
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig
+
+    torch.manual_seed(42)
+    gcfg = Gemma3TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        query_pre_attn_scalar=48,  # intentionally != head_dim to verify attn_scale wiring
+        sliding_window=16,
+        layer_types=["sliding_attention"] * 5 + ["full_attention"],
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+            "full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
+        },
+        hidden_activation="gelu_pytorch_tanh",
+        tie_word_embeddings=True,
+    )
+    hf_teacher = Gemma3ForCausalLM(gcfg).to(DEVICE).eval()
+    # Perturb Gemma3RMSNorm weights away from 0 so 1.0 + weight is genuinely exercised
+    with torch.no_grad():
+        for m in hf_teacher.modules():
+            if type(m).__name__ == "Gemma3RMSNorm":
+                m.weight.normal_(0.0, 0.1)
+
+    student = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+    )
+    student.eval()
+
+    # Only the 1 global layer carries side-adapter parameters; 5 sliding layers have zero adapter params
+    assert sum(1 for blk in student.layers if blk.mixer.is_sliding_only) == 5
+    assert sum(1 for blk in student.layers if not blk.mixer.is_sliding_only) == 1
+    ad_keys = student.adapter_state_dict()
+    assert ad_keys and all(k.startswith("layers.5.mixer.") for k in ad_keys)
+
+    # 1. Step-0 exact all_kv parity over T = 64 > sliding_window (16), plus last_only=True match
+    ids = torch.randint(0, 256, (1, 64), device=DEVICE)
+    with torch.no_grad():
+        t_logits = hf_teacher(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+        s_last = student(ids, force_routing="all_kv", last_only=True)
+    max_diff = (t_logits - s_logits).abs().max().item()
+    assert max_diff < 1e-4, f"Gemma 3 step-0 all_kv parity mismatch: max_diff={max_diff:.2e}"
+    assert s_last.shape == (1, 1, 256) and torch.allclose(s_last, s_logits[:, -1:, :], atol=1e-6)
+
+    # 2. Exact prefill == autoregressive decode parity across both sliding-window and Block-Exit layers
+    prompt_len = 52
+    with torch.no_grad():
+        full_logits = student(ids, routing_policy="threshold", force_routing="learned")
+        cache = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        pre_logits = student(ids[:, :prompt_len], cache=cache, routing_policy="threshold", force_routing="learned")
+        dec_steps = [pre_logits]
+        for t in range(prompt_len, ids.shape[1]):
+            dec_steps.append(student(ids[:, t : t + 1], cache=cache, routing_policy="threshold", force_routing="learned"))
+        stream_logits = torch.cat(dec_steps, dim=1)
+    parity_diff = (full_logits - stream_logits).abs().max().item()
+    assert parity_diff < 1e-4, f"Gemma 3 prefill vs decode parity mismatch: max_diff={parity_diff:.2e}"
+
+    stats = cache.memory_stats()
+    assert stats["seq_len"] == 64.0 and stats["dense_kv_mib"] > 0.0
+
+    # 3. Full Stage 1 -> Stage 3 (with gradient checkpointing) -> Calibrate -> Export/Reload
+    batches = [torch.randint(0, 256, (1, 64), device=DEVICE) for _ in range(4)]
+    m1 = stage1_block_exit_transfer(student, batches, lr=2e-3, max_steps=2)
+    assert math.isfinite(m1.end_loss)
+
+    student.set_gradient_checkpointing(True)
+    m3 = stage3_block_exit_kl_recovery(student, batches, teacher=None, lr=1e-3, max_steps=2, grad_accum=1)
+    student.set_gradient_checkpointing(False)
+    assert math.isfinite(m3.end_loss)
+
+    realized = calibrate_block_exit_thresholds(student, batches[:2], target_global_kv_budget=0.25)
+    assert 0.0 <= realized <= 1.0
+
+    ad_dir = export_side_adapter(student, tmp_path / "gemma3_ad", weight_dtype=torch.float32)
+    student2 = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+    )
+    load_side_adapter(student2, ad_dir)
+    student.eval()
+    student2.eval()
+    with torch.no_grad():
+        assert torch.allclose(
+            student(ids, routing_policy="threshold"),
+            student2(ids, routing_policy="threshold"),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+
+def test_gemma3_conditional_generation_unwrap_and_softcap_guard() -> None:
+    """Verify multimodal Gemma3ForConditionalGeneration text-tower unwrapping and softcap guard."""
+    from transformers import Gemma3Config, Gemma3ForCausalLM, Gemma3ForConditionalGeneration, Gemma3TextConfig, SiglipVisionConfig
+
+    torch.manual_seed(43)
+    tcfg = Gemma3TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=6,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        sliding_window=16,
+        layer_types=["sliding_attention"] * 5 + ["full_attention"],
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+            "full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
+        },
+        hidden_activation="gelu_pytorch_tanh",
+        tie_word_embeddings=True,
+    )
+    vcfg = SiglipVisionConfig(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, image_size=14, patch_size=14
+    )
+    mm_teacher = Gemma3ForConditionalGeneration(Gemma3Config(text_config=tcfg, vision_config=vcfg, mm_tokens_per_image=1)).to(DEVICE).eval()
+    student = convert_hf_to_block_exit_adapter(
+        mm_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+    ).eval()
+
+    ids = torch.randint(0, 256, (1, 48), device=DEVICE)
+    with torch.no_grad():
+        max_diff = (mm_teacher(ids).logits - student(ids, force_routing="all_kv")).abs().max().item()
+    assert max_diff < 1e-4, f"Gemma3ForConditionalGeneration step-0 mismatch: max_diff={max_diff:.2e}"
+
+    # Softcapping guard (e.g. Gemma 2) must raise clearly instead of silently diverging
+    softcap_cfg = Gemma3TextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        attn_logit_softcapping=50.0,
+    )
+    softcap_model = Gemma3ForCausalLM(softcap_cfg).to(DEVICE).eval()
+    with pytest.raises(ValueError, match="softcapping"):
+        convert_hf_to_block_exit_adapter(softcap_model)

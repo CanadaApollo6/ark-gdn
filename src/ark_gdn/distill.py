@@ -36,6 +36,81 @@ def _copy_linear(dst: nn.Linear, src: nn.Linear) -> None:
             dst.bias.copy_(src.bias.to(dtype=dst.bias.dtype))
 
 
+def _is_unit_offset_rmsnorm(mod: nn.Module) -> bool:
+    """Return True for Gemma-style RMSNorm layers that compute `norm(x) * (1 + weight)`."""
+    return type(mod).__name__ in ("GemmaRMSNorm", "Gemma2RMSNorm", "Gemma3RMSNorm")
+
+
+def _copy_rmsnorm(dst: nn.Module, src: nn.Module) -> None:
+    with torch.no_grad():
+        if _is_unit_offset_rmsnorm(src):
+            # Keep +1-shifted Gemma RMSNorm weights in FP32 so small offsets near 0 don't quantize in BF16.
+            val = (1.0 + src.weight.detach().float()).to(device=dst.weight.device)
+            if dst.weight.dtype != torch.float32:
+                dst.weight.data = val
+            else:
+                dst.weight.copy_(val)
+        else:
+            dst.weight.copy_(src.weight.to(device=dst.weight.device, dtype=dst.weight.dtype))
+
+
+def _extract_block_exit_rope(hc) -> tuple[float, float, float | None]:
+    """Validate and extract `(rope_theta, rope_linear_factor, rope_local_theta)` for Block-Exit conversion.
+
+    Supports:
+      - Standard single-RoPE models (Llama / Qwen2 / Qwen3) with `default` or `linear` scaling.
+      - Hybrid sliding/global RoPE models (Gemma 3) with `rope_parameters = {'sliding_attention': ..., 'full_attention': ...}`
+        or legacy `rope_local_base_freq` + `rope_scaling`.
+    """
+    rope_params = getattr(hc, "rope_parameters", None)
+    rope_scaling = getattr(hc, "rope_scaling", None)
+
+    def _parse_single(d: dict, *, allow_linear: bool, fallback_theta: float | None = None) -> tuple[float, float]:
+        partial = d.get("partial_rotary_factor")
+        if partial is not None and abs(float(partial) - 1.0) > 1e-6:
+            raise ValueError(f"unsupported partial_rotary_factor={partial!r} (only full RoPE is supported)")
+        rtype = d.get("rope_type") or d.get("type")
+        if rtype in (None, "default"):
+            factor = 1.0
+        elif rtype == "linear" and allow_linear:
+            factor = float(d.get("factor", 1.0))
+        else:
+            raise ValueError(
+                f"unsupported HF rope_type={rtype!r} (Block-Exit supports default and linear RoPE)"
+            )
+        theta = d.get("rope_theta", fallback_theta)
+        return float(10_000.0 if theta is None else theta), factor
+
+    # Gemma 3 transformers 5.x nested per-layer-type rope_parameters
+    if isinstance(rope_params, dict) and ("full_attention" in rope_params or "sliding_attention" in rope_params):
+        full_cfg = rope_params.get("full_attention")
+        if not isinstance(full_cfg, dict):
+            raise ValueError("HF rope_parameters missing 'full_attention' entry")
+        rope_theta, linear_factor = _parse_single(
+            full_cfg, allow_linear=True, fallback_theta=getattr(hc, "rope_theta", None)
+        )
+        local_theta: float | None = None
+        slide_cfg = rope_params.get("sliding_attention")
+        if isinstance(slide_cfg, dict):
+            local_theta, _ = _parse_single(
+                slide_cfg, allow_linear=False, fallback_theta=getattr(hc, "rope_local_base_freq", None)
+            )
+        return rope_theta, linear_factor, local_theta
+
+    # Single-RoPE or legacy transformers 4.x layout
+    base_theta = getattr(hc, "rope_theta", None)
+    linear_factor = 1.0
+    for cfg_obj in (rope_scaling, rope_params):
+        if isinstance(cfg_obj, dict):
+            parsed_theta, parsed_factor = _parse_single(cfg_obj, allow_linear=True, fallback_theta=base_theta)
+            base_theta = parsed_theta
+            if parsed_factor != 1.0:
+                linear_factor = parsed_factor
+    local_base = getattr(hc, "rope_local_base_freq", None)
+    rope_local_theta = float(local_base) if local_base is not None else None
+    return float(10_000.0 if base_theta is None else base_theta), linear_factor, rope_local_theta
+
+
 def _check_supported_rope(hc) -> float:
     """Validate that the HF model uses standard unscaled RoPE and return rope_theta."""
     rope_scaling = getattr(hc, "rope_scaling", None)
@@ -521,20 +596,71 @@ def convert_hf_to_block_exit_adapter(
     gdn_v_lora_rank: int = 32,
     kv_block_size: int = 32,
 ) -> BlockExitArkGDNForCausalLM:
-    """Wrap a pretrained HF Llama / Qwen2 / Qwen3 CausalLM with a frozen-backbone Block-Exit Ark-GDN side-adapter.
+    """Wrap a pretrained HF Llama / Qwen2 / Qwen3 / Gemma 3 CausalLM with a frozen-backbone Block-Exit Ark-GDN side-adapter.
 
     100% of pretrained backbone weights stay frozen in `hf_model`'s dtype (e.g. BF16 on CUDA) to
-    minimize VRAM and guarantee zero catastrophic forgetting; ONLY the ~2% trainable side-adapter
+    minimize VRAM and guarantee zero catastrophic forgetting; ONLY the ~0.15-2% trainable side-adapter
     parameters are held in FP32 master precision for exact AdamW updates under BF16 autocast.
+    Hybrid sliding/global models (e.g. Gemma 3) keep native sliding layers frozen and O(1), attaching
+    the Block-Exit Ark-GDN side-adapter only to global full-attention layers.
     """
-    hc = hf_model.config
-    inner = hf_model.model
-    first_attn = inner.layers[0].self_attn
+    if hasattr(hf_model.config, "text_config") and hasattr(hf_model.model, "language_model"):
+        hc = hf_model.config.text_config
+        inner = hf_model.model.language_model
+    else:
+        hc = hf_model.config
+        inner = hf_model.model
+
+    if getattr(hc, "attn_logit_softcapping", None) is not None or getattr(hc, "final_logit_softcapping", None) is not None:
+        raise ValueError("HF models with attention or final logit softcapping (e.g. Gemma 2) are not supported yet")
+
+    first_layer = inner.layers[0]
+    first_attn = first_layer.self_attn
+    if first_attn.o_proj.bias is not None:
+        raise ValueError("HF models with o_proj bias are not supported yet")
     has_qkv_bias = first_attn.q_proj.bias is not None
     has_qk_norm = hasattr(first_attn, "q_norm") and first_attn.q_norm is not None
+    use_post_norms = hasattr(first_layer, "pre_feedforward_layernorm") and hasattr(
+        first_layer, "post_feedforward_layernorm"
+    )
 
     head_dim = getattr(hc, "head_dim", None) or (hc.hidden_size // hc.num_attention_heads)
-    rope_theta = _check_supported_rope(hc)
+    rope_theta, rope_linear_factor, rope_local_theta = _extract_block_exit_rope(hc)
+
+    embed_scale = 1.0
+    if hasattr(inner.embed_tokens, "scalar_embed_scale"):
+        embed_scale = float(inner.embed_tokens.scalar_embed_scale)
+    elif hasattr(inner.embed_tokens, "embed_scale"):
+        es = inner.embed_tokens.embed_scale
+        embed_scale = float(es.item() if isinstance(es, torch.Tensor) else es)
+
+    q_pre_scalar = getattr(hc, "query_pre_attn_scalar", None)
+    attn_scale = (float(q_pre_scalar) ** -0.5) if q_pre_scalar is not None else None
+
+    raw_act = getattr(hc, "hidden_activation", None) or getattr(hc, "hidden_act", "silu")
+    if raw_act == "silu":
+        mlp_activation = "silu"
+    elif raw_act in ("gelu_pytorch_tanh", "gelu_new"):
+        mlp_activation = "gelu_pytorch_tanh"
+    else:
+        raise ValueError(f"Unsupported HF MLP activation: {raw_act!r}")
+
+    layer_types = getattr(hc, "layer_types", None)
+    sliding_window = getattr(hc, "sliding_window", None)
+    layer_sliding_windows: list[int | None] | None = None
+    if layer_types is not None and any(lt == "sliding_attention" for lt in layer_types):
+        if sliding_window is None:
+            raise ValueError("HF config specifies sliding_attention layers but sliding_window is None")
+        layer_sliding_windows = [
+            int(sliding_window) if lt == "sliding_attention" else None
+            for lt in layer_types
+        ]
+        if all(sw is not None for sw in layer_sliding_windows):
+            raise ValueError("HF model has no full_attention layers to adapt with Block-Exit Ark-GDN")
+
+    tie_word_embeddings = bool(
+        getattr(hc, "tie_word_embeddings", getattr(hf_model.config, "tie_word_embeddings", False))
+    )
 
     cfg = BlockExitConfig(
         vocab_size=int(hc.vocab_size),
@@ -547,9 +673,16 @@ def convert_hf_to_block_exit_adapter(
         max_position_embeddings=int(getattr(hc, "max_position_embeddings", 32_768)),
         rope_theta=float(rope_theta),
         rms_norm_eps=float(getattr(hc, "rms_norm_eps", 1e-6)),
-        tie_word_embeddings=bool(getattr(hc, "tie_word_embeddings", False)),
+        tie_word_embeddings=tie_word_embeddings,
         qkv_bias=has_qkv_bias,
         qk_norm=has_qk_norm,
+        embed_scale=embed_scale,
+        attn_scale=attn_scale,
+        mlp_activation=mlp_activation,
+        use_post_norms=use_post_norms,
+        rope_linear_factor=float(rope_linear_factor),
+        rope_local_theta=rope_local_theta,
+        layer_sliding_windows=layer_sliding_windows,
         sink_tokens=sink_tokens,
         local_window=local_window,
         block_span=block_span,
@@ -560,7 +693,7 @@ def convert_hf_to_block_exit_adapter(
         kv_block_size=kv_block_size,
     )
 
-    ref_param = next(hf_model.parameters())
+    ref_param = next(inner.parameters())
     backbone_dtype = ref_param.dtype
     device = ref_param.device
     student = BlockExitArkGDNForCausalLM(cfg).to(device=device, dtype=backbone_dtype)
@@ -568,6 +701,8 @@ def convert_hf_to_block_exit_adapter(
     # Promote ONLY the lightweight trainable side-adapter parameters to FP32 master weights!
     prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
     for blk in student.layers:
+        if blk.mixer.is_sliding_only:
+            continue
         for name, mod in blk.mixer.named_modules():
             if any(name == pref or name.startswith(pref) for pref in prefixes):
                 mod.to(dtype=torch.float32)
@@ -577,13 +712,19 @@ def convert_hf_to_block_exit_adapter(
 
     with torch.no_grad():
         student.embed_tokens.weight.copy_(inner.embed_tokens.weight.to(dtype=backbone_dtype))
-        student.norm.weight.copy_(inner.norm.weight.to(dtype=backbone_dtype))
+        _copy_rmsnorm(student.norm, inner.norm)
         if not cfg.tie_word_embeddings:
             student.lm_head.weight.copy_(hf_model.lm_head.weight.to(dtype=backbone_dtype))
 
         for dst_block, src_layer in zip(student.layers, inner.layers):
-            dst_block.attn_norm.weight.copy_(src_layer.input_layernorm.weight.to(dtype=backbone_dtype))
-            dst_block.mlp_norm.weight.copy_(src_layer.post_attention_layernorm.weight.to(dtype=backbone_dtype))
+            _copy_rmsnorm(dst_block.attn_norm, src_layer.input_layernorm)
+            if use_post_norms:
+                assert dst_block.post_attn_norm is not None and dst_block.post_mlp_norm is not None
+                _copy_rmsnorm(dst_block.post_attn_norm, src_layer.post_attention_layernorm)
+                _copy_rmsnorm(dst_block.mlp_norm, src_layer.pre_feedforward_layernorm)
+                _copy_rmsnorm(dst_block.post_mlp_norm, src_layer.post_feedforward_layernorm)
+            else:
+                _copy_rmsnorm(dst_block.mlp_norm, src_layer.post_attention_layernorm)
             _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
             _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
             _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
@@ -596,11 +737,11 @@ def convert_hf_to_block_exit_adapter(
             _copy_linear(dst_mix.o_proj, src_attn.o_proj)
 
             if has_qk_norm and dst_mix.q_norm is not None and dst_mix.k_norm is not None:
-                dst_mix.q_norm.weight.copy_(src_attn.q_norm.weight.to(dtype=backbone_dtype))
-                dst_mix.k_norm.weight.copy_(src_attn.k_norm.weight.to(dtype=backbone_dtype))
+                _copy_rmsnorm(dst_mix.q_norm, src_attn.q_norm)
+                _copy_rmsnorm(dst_mix.k_norm, src_attn.k_norm)
                 if dst_mix.q_norm_rec is not None and dst_mix.k_norm_rec is not None:
-                    dst_mix.q_norm_rec.weight.copy_(src_attn.q_norm.weight.float())
-                    dst_mix.k_norm_rec.weight.copy_(src_attn.k_norm.weight.float())
+                    _copy_rmsnorm(dst_mix.q_norm_rec, src_attn.q_norm)
+                    _copy_rmsnorm(dst_mix.k_norm_rec, src_attn.k_norm)
 
     student.freeze_backbone()
     return student
@@ -638,10 +779,11 @@ def stage1_block_exit_transfer(
 
     device = next(student.parameters()).device
     use_amp = amp_dtype is not None and device.type == "cuda"
-    L = len(student.layers)
+    n_adapted = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
+    if n_adapted == 0:
+        raise ValueError("stage1_block_exit_transfer requires at least one adapted global layer")
     H_q, H_kv, G, D = cfg.num_heads, cfg.num_kv_heads, cfg.num_kv_groups, cfg.head_dim
     S, W, B_span = cfg.sink_tokens, cfg.local_window, cfg.block_span
-    scale = D ** -0.5
 
     first_loss = 0.0
     last_loss = 0.0
@@ -657,14 +799,12 @@ def stage1_block_exit_transfer(
         opt.zero_grad(set_to_none=True)
 
         # Collect exact teacher trajectory once under no_grad
-        h_ins: list[torch.Tensor] = []
+        h_ins: list[torch.Tensor | None] = []
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            x = student.embed_tokens(input_ids)
+            x = student._embed(input_ids)
             for blk in student.layers:
-                h = blk.attn_norm(x)
-                h_ins.append(h.detach())
-                x = x + blk.mixer(h, rotary=student.rotary, force_routing="all_kv")
-                x = x + blk.mlp(blk.mlp_norm(x))
+                h_ins.append(None if blk.mixer.is_sliding_only else blk.attn_norm(x).detach())
+                x = blk(x, rotary=student._rotary_for_block(blk), force_routing="all_kv")
 
         pos = torch.arange(T, device=device)
         dist = pos.unsqueeze(1) - pos.unsqueeze(0)
@@ -685,6 +825,9 @@ def stage1_block_exit_transfer(
         step_loss = 0.0
         for blk, h in zip(student.layers, h_ins):
             m = blk.mixer
+            if m.is_sliding_only or h is None:
+                continue
+            scale = m.attn_scale
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 with torch.no_grad():
                     q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
@@ -719,6 +862,7 @@ def stage1_block_exit_transfer(
                         q_exp, k_exp, v_bh,
                         sink_tokens=S, local_window=W,
                         win_min_d=cfg.win_min_d, win_obs_w=cfg.win_obs_window,
+                        scale=scale,
                     )
                     kn = F.normalize(k_norope[:, S:].transpose(1, 2).float(), dim=-1)
                     kc = kn.cumsum(dim=2)
@@ -799,7 +943,7 @@ def stage1_block_exit_transfer(
                 norm_f = o_full.pow(2).sum(dim=-1).clamp_min(1e-4)
                 loss_o = (err_f[has_D_mask] / norm_f[has_D_mask]).mean() if has_any_D else h.new_zeros((), dtype=torch.float32)
 
-                layer_loss = (0.3 * loss_r + 0.5 * loss_g + 2.0 * loss_o) / L
+                layer_loss = (0.3 * loss_r + 0.5 * loss_g + 2.0 * loss_o) / n_adapted
 
             layer_loss.backward()
             step_loss += float(layer_loss.item())
@@ -810,6 +954,8 @@ def stage1_block_exit_transfer(
         # Keep key-novelty prior anchored so OOD needle retention stays strong!
         with torch.no_grad():
             for blk in student.layers:
+                if blk.mixer.is_sliding_only:
+                    continue
                 blk.mixer.router_stat_weights[:, 0].clamp_(min=1.0)
                 blk.mixer.router_stat_weights[:, 1].clamp_(0.1, 0.8)
                 blk.mixer.router_stat_weights[:, 2].clamp_(0.0, 0.6)
@@ -972,7 +1118,7 @@ def calibrate_block_exit_thresholds(
         for input_ids in batches:
             if input_ids.shape[1] <= S + W:
                 continue
-            xs_cpu.append(student.embed_tokens(input_ids.to(device)).cpu())
+            xs_cpu.append(student._embed(input_ids.to(device)).cpu())
     if not xs_cpu:
         return 0.0
 
@@ -982,59 +1128,62 @@ def calibrate_block_exit_thresholds(
 
     for blk in student.layers:
         m = blk.mixer
-        layer_scores: list[torch.Tensor] = []
-        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            for x_cpu in xs_cpu:
-                x = x_cpu.to(device)
-                B, T, _ = x.shape
-                cos, sin = student.rotary(T, offset=0, device=device)
-                h = blk.attn_norm(x)
-                q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
-                v = v_raw.view(B, T, H_kv, D)
-                k_norope = k_raw.view(B, T, H_kv, D)
-                q_exp = q_raw.view(B, T, H_q, D)
-                if m.q_norm is not None and m.k_norm is not None:
-                    q_exp = m.q_norm(q_exp)
-                    k_norope = m.k_norm(k_norope)
-                q_bh = apply_rope(q_exp, cos, sin).transpose(1, 2)
-                k_bh = apply_rope(k_norope, cos, sin).transpose(1, 2)
-                v_bh = v.transpose(1, 2)
-                _, _, win_mid = _base_local_sink_attention_prefill(
-                    q_bh, k_bh, v_bh,
-                    sink_tokens=S, local_window=W,
-                    win_min_d=cfg.win_min_d, win_obs_w=cfg.win_obs_window,
-                )
-                kn = F.normalize(k_norope[:, S:].transpose(1, 2).float(), dim=-1)
-                kc = kn.cumsum(dim=2)
-                kp = torch.zeros_like(kn)
-                if T - S > 1:
-                    kp[:, :, 1:] = F.normalize(kc[:, :, :-1], dim=-1)
-                knov = (1.0 - (kn * kp).sum(dim=-1)).clamp_min(1e-4)
-                knov[:, :, 0] = 1e-4
-                z_knov, _, _, _ = _running_zscore_causal(knov)
-                z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
-                ws = m.router_stat_weights.float()
-                r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:]).transpose(1, 2).float())
-                partial = torch.zeros((B, H_kv, T), device=device, dtype=torch.float32)
-                partial[:, :, S:] = r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm
-                _, z_blk, _, _, _, _, _, _, _ = m._score_and_mask_blocks(
-                    partial, win_mid, routing_policy="threshold", global_kv_budget=budget
-                )
-                if z_blk.numel() > 0:
-                    layer_scores.append(z_blk.transpose(0, 1).reshape(H_kv, -1).cpu())
+        rot = student._rotary_for_block(blk)
+        if not m.is_sliding_only:
+            layer_scores: list[torch.Tensor] = []
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                for x_cpu in xs_cpu:
+                    x = x_cpu.to(device)
+                    B, T, _ = x.shape
+                    cos, sin = rot(T, offset=0, device=device)
+                    h = blk.attn_norm(x)
+                    q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
+                    v = v_raw.view(B, T, H_kv, D)
+                    k_norope = k_raw.view(B, T, H_kv, D)
+                    q_exp = q_raw.view(B, T, H_q, D)
+                    if m.q_norm is not None and m.k_norm is not None:
+                        q_exp = m.q_norm(q_exp)
+                        k_norope = m.k_norm(k_norope)
+                    q_bh = apply_rope(q_exp, cos, sin).transpose(1, 2)
+                    k_bh = apply_rope(k_norope, cos, sin).transpose(1, 2)
+                    v_bh = v.transpose(1, 2)
+                    _, _, win_mid = _base_local_sink_attention_prefill(
+                        q_bh, k_bh, v_bh,
+                        sink_tokens=S, local_window=W,
+                        win_min_d=cfg.win_min_d, win_obs_w=cfg.win_obs_window,
+                        scale=m.attn_scale,
+                    )
+                    kn = F.normalize(k_norope[:, S:].transpose(1, 2).float(), dim=-1)
+                    kc = kn.cumsum(dim=2)
+                    kp = torch.zeros_like(kn)
+                    if T - S > 1:
+                        kp[:, :, 1:] = F.normalize(kc[:, :, :-1], dim=-1)
+                    knov = (1.0 - (kn * kp).sum(dim=-1)).clamp_min(1e-4)
+                    knov[:, :, 0] = 1e-4
+                    z_knov, _, _, _ = _running_zscore_causal(knov)
+                    z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
+                    ws = m.router_stat_weights.float()
+                    r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:]).transpose(1, 2).float())
+                    partial = torch.zeros((B, H_kv, T), device=device, dtype=torch.float32)
+                    partial[:, :, S:] = r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm
+                    _, z_blk, _, _, _, _, _, _, _ = m._score_and_mask_blocks(
+                        partial, win_mid, routing_policy="threshold", global_kv_budget=budget
+                    )
+                    if z_blk.numel() > 0:
+                        layer_scores.append(z_blk.transpose(0, 1).reshape(H_kv, -1).cpu())
 
-        if layer_scores:
-            cat = torch.cat(layer_scores, dim=-1)  # [H_kv, N_total]
-            thrs = torch.quantile(cat, q_level, dim=-1)
-            m.router_threshold.data.copy_(thrs.to(device=device, dtype=m.router_threshold.dtype))
-            kept_total += int((cat >= thrs.unsqueeze(-1)).sum().item())
-            cand_total += int(cat.numel())
+            if layer_scores:
+                cat = torch.cat(layer_scores, dim=-1)  # [H_kv, N_total]
+                thrs = torch.quantile(cat, q_level, dim=-1)
+                m.router_threshold.data.copy_(thrs.to(device=device, dtype=m.router_threshold.dtype))
+                kept_total += int((cat >= thrs.unsqueeze(-1)).sum().item())
+                cand_total += int(cat.numel())
 
-        # Propagate using this layer's newly calibrated streaming threshold + GDN!
+        # Propagate using this layer's newly calibrated streaming threshold + GDN (or frozen sliding window)!
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             for idx in range(len(xs_cpu)):
                 x = xs_cpu[idx].to(device)
-                x = blk(x, rotary=student.rotary, routing_policy="threshold", force_routing="learned")
+                x = blk(x, rotary=rot, routing_policy="threshold", force_routing="learned")
                 xs_cpu[idx] = x.cpu()
 
     return kept_total / max(cand_total, 1)
@@ -1060,7 +1209,16 @@ def export_side_adapter(
     cfg_tmp.write_text(json.dumps(meta, indent=2) + "\n")
     os.replace(cfg_tmp, out_path / "adapter_config.json")
 
-    fp32_keep = ("A_log", "dt_bias", "raw_mass_scale", "router_threshold", "router_stat_weights", "gdn_scale")
+    fp32_keep = (
+        "A_log",
+        "dt_bias",
+        "raw_mass_scale",
+        "router_threshold",
+        "router_stat_weights",
+        "gdn_scale",
+        "q_norm_rec",
+        "k_norm_rec",
+    )
     raw_state = model.adapter_state_dict()
     state = {
         k: (v.float() if any(s in k for s in fp32_keep) else v.to(dtype=weight_dtype)).contiguous()
@@ -1105,8 +1263,12 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
     expected = set(model.adapter_state_dict().keys())
     loaded = set(sd.keys())
     missing = sorted(expected - loaded)
-    if missing:
-        raise ValueError(f"Side-adapter missing {len(missing)} keys (first 5: {missing[:5]})")
+    extra = sorted(loaded - expected)
+    if missing or extra:
+        raise ValueError(
+            f"Side-adapter key mismatch: {len(missing)} missing (first 5: {missing[:5]}), "
+            f"{len(extra)} unexpected (first 5: {extra[:5]})"
+        )
 
     with torch.no_grad():
         named_params = dict(model.named_parameters())

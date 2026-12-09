@@ -71,12 +71,16 @@ def take_token_batches(
     seq_len: int,
     batch_size: int,
     n_batches: int,
+    *,
+    bos_token_id: int | None = None,
 ) -> list[torch.Tensor]:
+    prefix = [bos_token_id] if bos_token_id is not None else []
+    body = seq_len - len(prefix)
     out: list[torch.Tensor] = []
     for _ in range(n_batches):
         rows: list[list[int]] = []
         for _ in range(batch_size):
-            seq = [next(token_iter) for _ in range(seq_len)]
+            seq = prefix + [next(token_iter) for _ in range(body)]
             rows.append(seq)
         out.append(torch.tensor(rows, dtype=torch.long))
     return out
@@ -88,11 +92,14 @@ def stream_token_batches(
     batch_size: int,
     *,
     skip_tokens: int = 0,
+    bos_token_id: int | None = None,
 ) -> Iterator[torch.Tensor]:
     if skip_tokens > 0:
         deque(itertools.islice(token_iter, skip_tokens), maxlen=0)
+    prefix = [bos_token_id] if bos_token_id is not None else []
+    body = seq_len - len(prefix)
     while True:
-        rows = [[next(token_iter) for _ in range(seq_len)] for _ in range(batch_size)]
+        rows = [prefix + [next(token_iter) for _ in range(body)] for _ in range(batch_size)]
         yield torch.tensor(rows, dtype=torch.long)
 
 
@@ -106,6 +113,9 @@ def make_local_chunks(
     shuffle: bool = True,
 ) -> list[list[int]]:
     eos = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else 0
+    bos = tokenizer.bos_token_id
+    prefix = [bos] if bos is not None else []
+    body = seq_len - len(prefix)
     paths: list[str] = []
     for pat in patterns:
         paths.extend(sorted(glob.glob(pat, recursive=True)))
@@ -120,7 +130,7 @@ def make_local_chunks(
         if len(txt) > 100:
             ids.extend(tokenizer.encode(txt, add_special_tokens=False))
             ids.append(eos)
-    chunks = [ids[i : i + seq_len] for i in range(0, len(ids) - seq_len, seq_len)]
+    chunks = [prefix + ids[i : i + body] for i in range(0, len(ids) - body, body)]
     if shuffle:
         random.Random(seed).shuffle(chunks)
     return chunks
@@ -248,6 +258,19 @@ def eval_ppl(model, batches: list[torch.Tensor], device: torch.device, amp_dtype
     return math.exp(min(sum(losses) / max(len(losses), 1), 20.0))
 
 
+def _load_hf_teacher(model_id: str, dtype: torch.dtype):
+    from transformers import AutoModelForCausalLM
+
+    try:
+        return AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)
+    except ValueError as err:
+        if "Unrecognized configuration class" not in str(err):
+            raise
+        from transformers import AutoModelForImageTextToText
+
+        return AutoModelForImageTextToText.from_pretrained(model_id, dtype=dtype)
+
+
 @torch.no_grad()
 def eval_streaming_niah(
     model,
@@ -278,7 +301,8 @@ def eval_streaming_niah(
         while len(buf) < hay_len:
             buf = buf + filler_tokens
         ins = int(hay_len * depth)
-        prompt = buf[:ins] + needle + buf[ins:hay_len] + query
+        bos = [tokenizer.bos_token_id] if tokenizer.bos_token_id is not None else []
+        prompt = bos + buf[:ins] + needle + buf[ins:hay_len] + query
         inp = torch.tensor([prompt], dtype=torch.long, device=device)
 
         if is_teacher:
@@ -343,14 +367,14 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     state_file = out_dir / "train_state.json"
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-    print(f"Loading frozen teacher {args.model} ({dtype} on {device})...", flush=True)
+    print(f"Loading frozen teacher {args.model} ({dtype}, staged via CPU -> {device})...", flush=True)
     tok = AutoTokenizer.from_pretrained(args.model)
-    teacher = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
+    teacher = _load_hf_teacher(args.model, dtype=dtype).eval()
     for param in teacher.parameters():
         param.requires_grad_(False)
 
@@ -362,10 +386,12 @@ def main() -> None:
         target_global_kv_budget=args.kv_budget,
     )
     adapter_params = student.freeze_backbone()
+    student.to(device)
     n_total = sum(p.numel() for p in student.parameters())
     n_adapt = sum(p.numel() for p in adapter_params)
+    n_adapted_layers = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
     print(
-        f"Backbone 100% frozen ({n_total/1e6:.1f}M total) | "
+        f"Backbone 100% frozen ({n_total/1e6:.1f}M total, {n_adapted_layers}/{len(student.layers)} adapted layers) | "
         f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({100*n_adapt/n_total:.2f}%, {2*n_adapt/1e6:.1f} MB BF16)",
         flush=True,
     )
@@ -423,28 +449,45 @@ def main() -> None:
         eval_2k = [torch.tensor([c], dtype=torch.long) for c in ev2_chunks[: max(args.eval_batches // 2, 1)]]
         cal_batches = [torch.tensor([c], dtype=torch.long) for c in cal_pool[:16]]
     else:
+        bos_id = tok.bos_token_id
+        s1_body = args.seq_len - (1 if bos_id is not None else 0)
+        s3_body = s3_seq_len - (1 if bos_id is not None else 0)
         hf_tok_iter = iter_hf_tokens(tok, args.dataset, args.dataset_config)
-        eval_1k = take_token_batches(hf_tok_iter, args.seq_len, 1, args.eval_batches)
+        eval_1k = take_token_batches(hf_tok_iter, args.seq_len, 1, args.eval_batches, bos_token_id=bos_id)
         if args.eval_ood_len > args.seq_len:
-            eval_2k = take_token_batches(hf_tok_iter, args.eval_ood_len, 1, max(args.eval_batches // 2, 1))
-        cal_batches = take_token_batches(hf_tok_iter, s3_seq_len, 1, 12)
-        s1_skip_toks = s1_start * args.batch_size * args.seq_len
+            eval_2k = take_token_batches(
+                hf_tok_iter, args.eval_ood_len, 1, max(args.eval_batches // 2, 1), bos_token_id=bos_id
+            )
+        cal_batches = take_token_batches(hf_tok_iter, s3_seq_len, 1, 12, bos_token_id=bos_id)
+        s1_skip_toks = s1_start * args.batch_size * s1_body
         if s1_skip_toks > 0:
             deque(itertools.islice(hf_tok_iter, s1_skip_toks), maxlen=0)
-        s3_skip_toks = s3_start * args.grad_accum * args.batch_size * s3_seq_len
-        stream_s1 = stream_token_batches(hf_tok_iter, args.seq_len, args.batch_size)
-        stream_s3 = stream_token_batches(hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3_skip_toks)
+        s3_skip_toks = s3_start * args.grad_accum * args.batch_size * s3_body
+        stream_s1 = stream_token_batches(hf_tok_iter, args.seq_len, args.batch_size, bos_token_id=bos_id)
+        stream_s3 = stream_token_batches(
+            hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3_skip_toks, bos_token_id=bos_id
+        )
 
     if args.niah_mix_prob > 0.0:
         min_dist = args.local_window + 16
         stream_s1 = mix_synthetic_retrieval(stream_s1, tok, args.niah_mix_prob, min_distance=min_dist, seed=101 + s1_start)
         stream_s3 = mix_synthetic_retrieval(stream_s3, tok, args.niah_mix_prob, min_distance=min_dist, seed=202 + s3_start)
 
-    # Step-0 exact all_kv verification (teacher vs frozen backbone)
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+    # Step-0 exact all_kv verification (never hold teacher and student on GPU simultaneously)
+    with torch.no_grad():
         sample = eval_1k[0][: min(2, eval_1k[0].size(0))].to(device)
-        t_logits = teacher(sample).logits.float()
-        s_logits = student(sample, force_routing="all_kv").float()
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+            s_logits = student(sample, force_routing="all_kv").float().cpu()
+        if device.type == "cuda":
+            student.cpu()
+            torch.cuda.empty_cache()
+        teacher.to(device).eval()
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+            t_logits = teacher(sample).logits.float().cpu()
+        teacher.cpu()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+            student.to(device)
         diff = (t_logits - s_logits).abs()
         step0_max = float(diff.max().item())
         step0_mean = float(diff.mean().item())
@@ -460,8 +503,6 @@ def main() -> None:
     else:
         assert step0_max < 1e-2
 
-    # Free GPU memory during Stage 1/3 by parking HF teacher on CPU (student's frozen backbone under all_kv is exact)
-    teacher.cpu()
     if device.type == "cuda":
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
@@ -562,12 +603,11 @@ def main() -> None:
     ad_mib = ad_file.stat().st_size / (1024.0 ** 2) if ad_file.exists() else 0.0
     print(f"Exported side-adapter to {out_path} ({ad_mib:.2f} MiB)", flush=True)
 
-    # Reload HF teacher on device for direct teacher baseline comparison
-    teacher.to(device).eval()
-
     results: dict = {
         "teacher_model": args.model,
         "adapter_params": n_adapt,
+        "adapted_layers": n_adapted_layers,
+        "total_layers": len(student.layers),
         "adapter_file_mib": round(ad_mib, 2),
         "peak_train_vram_gib": round(peak_train_gib, 2),
         "seq_len": args.seq_len,
@@ -584,20 +624,19 @@ def main() -> None:
     if s1_start > 0 or s3_start > 0:
         results["resumed_from"] = {"stage1_step": s1_start, "stage3_step": s3_start}
 
-    eval_modes = [
-        ("teacher", True, {}),
-        ("window_only", False, {"force_routing": "window_only"}),
-        ("no_gdn_topk", False, {"routing_policy": "topk", "global_kv_budget": args.kv_budget, "force_routing": "no_gdn"}),
-        ("ark_gdn_topk", False, {"routing_policy": "topk", "global_kv_budget": args.kv_budget, "force_routing": "learned"}),
-        ("ark_gdn_stream", False, {"routing_policy": "threshold", "force_routing": "learned"}),
+    student_modes = [
+        ("window_only", {"force_routing": "window_only"}),
+        ("no_gdn_topk", {"routing_policy": "topk", "global_kv_budget": args.kv_budget, "force_routing": "no_gdn"}),
+        ("ark_gdn_topk", {"routing_policy": "topk", "global_kv_budget": args.kv_budget, "force_routing": "learned"}),
+        ("ark_gdn_stream", {"routing_policy": "threshold", "force_routing": "learned"}),
     ]
-    print("\n=== HELD-OUT EVALUATION ===", flush=True)
-    for name, is_t, kw in eval_modes:
-        p1 = eval_ppl(teacher if is_t else student, eval_1k, device, dtype, **kw)
+    print("\n=== HELD-OUT EVALUATION (STUDENT) ===", flush=True)
+    for name, kw in student_modes:
+        p1 = eval_ppl(student, eval_1k, device, dtype, **kw)
         results["ppl_1k"][name] = round(p1, 3)
         p2_str = "   n/a"
         if eval_2k:
-            p2 = eval_ppl(teacher if is_t else student, eval_2k, device, dtype, **kw)
+            p2 = eval_ppl(student, eval_2k, device, dtype, **kw)
             results["ppl_2k"][name] = round(p2, 3)
             p2_str = f"{p2:6.3f}"
         print(f"  {name:18s}: PPL@{args.seq_len}={p1:6.3f} | PPL@{args.eval_ood_len}={p2_str}", flush=True)
@@ -614,7 +653,17 @@ def main() -> None:
         flush=True,
     )
 
-    # Optional clean multi-length streaming NIAH evaluation (backed by real BlockExitArkCache)
+    # Measure real BlockExitArkCache memory stats on an eval sequence before swapping student off GPU
+    sample_mem = (eval_2k[0] if eval_2k else eval_1k[0])[:1].to(device)
+    cache = student.create_cache(1, dtype=dtype, device=device, initial_blocks=4)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+        student(sample_mem, cache=cache, routing_policy="threshold", force_routing="learned")
+    mstats = cache.memory_stats()
+    results["block_exit_cache_stats"] = mstats
+    del cache
+
+    # Optional clean multi-length streaming NIAH evaluation (student first, then teacher alone on GPU)
+    filler_toks: list[int] | None = None
     if args.niah_haystack_glob:
         hay_paths = []
         for pat in args.niah_haystack_glob:
@@ -626,17 +675,10 @@ def main() -> None:
         for ctx_len in args.niah_lengths:
             key = str(ctx_len)
             results["niah"][key] = {}
-            print(f"\n=== STREAMING {ctx_len}-TOK NIAH (backed by real BlockExitArkCache) ===", flush=True)
-            for name, is_t, kw in eval_modes:
+            print(f"\n=== STREAMING {ctx_len}-TOK NIAH (STUDENT, BlockExitArkCache) ===", flush=True)
+            for name, kw in student_modes:
                 h, n = eval_streaming_niah(
-                    teacher if is_t else student,
-                    tok,
-                    filler_toks,
-                    device,
-                    dtype,
-                    ctx_tokens=ctx_len,
-                    is_teacher=is_t,
-                    **kw,
+                    student, tok, filler_toks, device, dtype, ctx_tokens=ctx_len, is_teacher=False, **kw
                 )
                 results["niah"][key][name] = f"{h}/{n}"
                 print(f"  {name:18s}: {h}/{n}", flush=True)
@@ -655,13 +697,29 @@ def main() -> None:
             print(f"  {'ark_gdn_elastic15':18s}: {h15}/{n15}", flush=True)
         results["elastic_15pct"]["niah"] = elastic_niah
 
-    # Measure real BlockExitArkCache memory stats on an eval sequence
-    sample_mem = (eval_2k[0] if eval_2k else eval_1k[0])[:1].to(device)
-    cache = student.create_cache(1, dtype=dtype, device=device, initial_blocks=4)
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
-        student(sample_mem, cache=cache, routing_policy="threshold", force_routing="learned")
-    mstats = cache.memory_stats()
-    results["block_exit_cache_stats"] = mstats
+    # Swap student off GPU before loading HF teacher so 4B-8B models never hold two backbones in VRAM
+    if device.type == "cuda":
+        student.cpu()
+        torch.cuda.empty_cache()
+    teacher.to(device).eval()
+
+    print("\n=== HELD-OUT EVALUATION (TEACHER) ===", flush=True)
+    p1_t = eval_ppl(teacher, eval_1k, device, dtype)
+    results["ppl_1k"]["teacher"] = round(p1_t, 3)
+    p2_t_str = "   n/a"
+    if eval_2k:
+        p2_t = eval_ppl(teacher, eval_2k, device, dtype)
+        results["ppl_2k"]["teacher"] = round(p2_t, 3)
+        p2_t_str = f"{p2_t:6.3f}"
+    print(f"  {'teacher':18s}: PPL@{args.seq_len}={p1_t:6.3f} | PPL@{args.eval_ood_len}={p2_t_str}", flush=True)
+
+    if filler_toks is not None:
+        for ctx_len in args.niah_lengths:
+            key = str(ctx_len)
+            h, n = eval_streaming_niah(teacher, tok, filler_toks, device, dtype, ctx_tokens=ctx_len, is_teacher=True)
+            results["niah"][key]["teacher"] = f"{h}/{n}"
+            print(f"  teacher NIAH@{ctx_len}: {h}/{n}", flush=True)
+
     _atomic_write_json(out_path / "side_adapter_report.json", results)
     print(
         f"\nBlockExitArkCache (T={int(mstats['seq_len'])}, B=1): "

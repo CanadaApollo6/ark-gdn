@@ -167,6 +167,43 @@ def _step_running_zscore(
     return z, new_sum, new_sq, new_cnt
 
 
+def _sliding_window_attention_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    sliding_window: int,
+    scale: float,
+    chunk_size: int = 512,
+) -> torch.Tensor:
+    """Exact causal sliding-window attention (dist < sliding_window) via fused SDPA in O(T * sw)."""
+    B, H_q, T, D = q.shape
+    G = H_q // k.shape[1]
+    k_rep = k.repeat_interleave(G, dim=1)
+    v_rep = v.repeat_interleave(G, dim=1)
+    if T <= sliding_window:
+        return F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True, scale=scale)
+    device = q.device
+    outs: list[torch.Tensor] = []
+    for q0 in range(0, T, chunk_size):
+        q1 = min(q0 + chunk_size, T)
+        k_lo = max(0, q0 - sliding_window + 1)
+        q_pos = torch.arange(q0, q1, device=device)
+        k_pos = torch.arange(k_lo, q1, device=device)
+        dist = q_pos.unsqueeze(1) - k_pos.unsqueeze(0)
+        valid = (dist >= 0) & (dist < sliding_window)
+        outs.append(
+            F.scaled_dot_product_attention(
+                q[:, :, q0:q1, :],
+                k_rep[:, :, k_lo:q1, :],
+                v_rep[:, :, k_lo:q1, :],
+                attn_mask=valid,
+                scale=scale,
+            )
+        )
+    return torch.cat(outs, dim=2)
+
+
 def _base_local_sink_attention_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -176,6 +213,7 @@ def _base_local_sink_attention_prefill(
     local_window: int,
     win_min_d: int,
     win_obs_w: int,
+    scale: float | None = None,
     chunk_size: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """O(T * (S + W)) exact softmax attention over Sinks U Local(W) + causal win_mid accumulation.
@@ -193,7 +231,7 @@ def _base_local_sink_attention_prefill(
     B, H_q, T, D = q.shape
     H_kv = k.shape[1]
     G = H_q // H_kv
-    scale = D ** -0.5
+    attn_scale = (D ** -0.5) if scale is None else float(scale)
     device = q.device
     S = min(sink_tokens, T)
 
@@ -231,7 +269,7 @@ def _base_local_sink_attention_prefill(
         is_sink_key = key_pos.unsqueeze(0) < S
         valid = (dist >= 0) & (is_sink_key | (dist < local_window))
 
-        scores = torch.matmul(q_c, k_cat.transpose(-2, -1)) * scale
+        scores = torch.matmul(q_c, k_cat.transpose(-2, -1)) * attn_scale
         scores = scores.masked_fill(~valid.unsqueeze(0).unsqueeze(0), -math.inf)
         lse_c = torch.logsumexp(scores, dim=-1)  # [B, H_q, C]
         p_c = torch.softmax(scores, dim=-1)      # [B, H_q, C, K_c]
@@ -267,6 +305,13 @@ class BlockExitConfig:
     tie_word_embeddings: bool = True
     qkv_bias: bool = False
     qk_norm: bool = True
+    embed_scale: float = 1.0
+    attn_scale: float | None = None
+    mlp_activation: str = "silu"
+    use_post_norms: bool = False
+    rope_linear_factor: float = 1.0
+    rope_local_theta: float | None = None
+    layer_sliding_windows: list[int | None] | None = None
 
     # Block-Exit Ark-GDN side-adapter hyperparameters
     sink_tokens: int = 4
@@ -288,6 +333,10 @@ class BlockExitConfig:
             raise ValueError(
                 f"local_window ({self.local_window}) must exceed block_span ({self.block_span}) "
                 f"so blocks finish local observation strictly before eviction"
+            )
+        if self.layer_sliding_windows is not None and len(self.layer_sliding_windows) != self.num_hidden_layers:
+            raise ValueError(
+                f"layer_sliding_windows length ({len(self.layer_sliding_windows)}) must match num_hidden_layers ({self.num_hidden_layers})"
             )
 
     @property
@@ -317,6 +366,7 @@ class BlockExitLayerCache:
         dtype: torch.dtype,
         device: torch.device,
         initial_blocks: int = 8,
+        sliding_window: int | None = None,
     ) -> None:
         B = batch_size
         H_kv = config.num_kv_heads
@@ -328,6 +378,16 @@ class BlockExitLayerCache:
         self.config = config
         self.dtype = dtype
         self.device = device
+        self.sliding_window = sliding_window
+
+        if sliding_window is not None:
+            # Frozen exact sliding-window layer (e.g. Gemma 3 local layers): O(1) ring buffer only
+            self.ring_k_exp = torch.zeros((B, H_kv, sliding_window, D), device=device, dtype=dtype)
+            self.ring_v = torch.zeros((B, H_kv, sliding_window, D), device=device, dtype=dtype)
+            self.ring_count = 0
+            self.global_kv = None
+            self.gdn_state = None
+            return
 
         # 1. Sink KV slots: [B, H_kv, S, D]
         self.sink_k = torch.zeros((B, H_kv, S, D), device=device, dtype=dtype)
@@ -379,9 +439,12 @@ class BlockExitLayerCache:
     def allocated_bytes(self) -> int:
         elem = torch.tensor([], dtype=self.dtype).element_size()
         B, H_kv, D = self.batch_size, self.config.num_kv_heads, self.config.head_dim
+        if self.sliding_window is not None:
+            return 2 * B * H_kv * self.sliding_window * D * elem
         S, W = self.config.sink_tokens, self.config.local_window
         sink_bytes = 2 * B * H_kv * S * D * elem
         ring_bytes = (4 * B * H_kv * W * D * elem) + (B * H_kv * W * (4 + elem + 4 + 4))
+        assert self.gdn_state is not None and self.global_kv is not None
         gdn_bytes = self.gdn_state.numel() * self.gdn_state.element_size()
         stats_bytes = self.k_sum.numel() * 4 + 9 * B * H_kv * 4
         return sink_bytes + ring_bytes + self.global_kv.allocated_bytes() + gdn_bytes + stats_bytes
@@ -404,28 +467,39 @@ class BlockExitArkCache:
         self.dtype = dtype
         self.device = torch.device(device)
         self.seq_len = 0
+        sws = config.layer_sliding_windows
         self.layers = [
-            BlockExitLayerCache(batch_size, config, dtype=dtype, device=self.device, initial_blocks=initial_blocks)
-            for _ in range(config.num_hidden_layers)
+            BlockExitLayerCache(
+                batch_size,
+                config,
+                dtype=dtype,
+                device=self.device,
+                initial_blocks=initial_blocks,
+                sliding_window=(sws[i] if sws is not None else None),
+            )
+            for i in range(config.num_hidden_layers)
         ]
 
     def memory_stats(self) -> dict[str, float]:
         total_b = sum(lc.allocated_bytes() for lc in self.layers)
-        global_kv_b = sum(lc.global_kv.allocated_bytes() for lc in self.layers)
-        gdn_b = sum(lc.gdn_state.numel() * lc.gdn_state.element_size() for lc in self.layers)
-        elem = torch.tensor([], dtype=self.dtype).element_size()
-        dense_b = (
-            self.config.num_hidden_layers
-            * 2
-            * self.batch_size
-            * self.config.num_kv_heads
-            * max(self.seq_len, 1)
-            * self.config.head_dim
-            * elem
+        global_kv_b = sum(lc.global_kv.allocated_bytes() for lc in self.layers if lc.global_kv is not None)
+        gdn_b = sum(
+            lc.gdn_state.numel() * lc.gdn_state.element_size()
+            for lc in self.layers
+            if lc.gdn_state is not None
         )
-        total_global_toks = sum(int(lc.global_kv.kv_lens.sum().item()) for lc in self.layers)
+        elem = torch.tensor([], dtype=self.dtype).element_size()
+        seq_t = max(self.seq_len, 1)
+        # Fair dense baseline: sliding layers cap at min(T, sw); global layers hold all T tokens
+        dense_toks_sum = sum(
+            min(seq_t, lc.sliding_window) if lc.sliding_window is not None else seq_t
+            for lc in self.layers
+        )
+        dense_b = dense_toks_sum * 2 * self.batch_size * self.config.num_kv_heads * self.config.head_dim * elem
+        adapted_layers = [lc for lc in self.layers if lc.global_kv is not None]
+        total_global_toks = sum(int(lc.global_kv.kv_lens.sum().item()) for lc in adapted_layers)
         total_evicted_slots = (
-            self.config.num_hidden_layers
+            max(len(adapted_layers), 1)
             * self.batch_size
             * self.config.num_kv_heads
             * max(self.seq_len - self.config.sink_tokens - self.config.local_window, 1)
@@ -455,8 +529,13 @@ class BlockExitArkGDNLayer(nn.Module):
         self.head_dim = config.head_dim
         self.q_dim = self.num_heads * self.head_dim
         self.kv_dim = self.num_kv_heads * self.head_dim
+        self.attn_scale = (self.head_dim ** -0.5) if config.attn_scale is None else float(config.attn_scale)
+        self.sliding_window = (
+            config.layer_sliding_windows[layer_idx] if config.layer_sliding_windows is not None else None
+        )
+        self.is_sliding_only = self.sliding_window is not None
 
-        # Frozen pretrained base attention projections (1:1 HF Llama / Qwen2 / Qwen3)
+        # Frozen pretrained base attention projections (1:1 HF Llama / Qwen2 / Qwen3 / Gemma 3)
         self.q_proj = nn.Linear(self.hidden_size, self.q_dim, bias=config.qkv_bias)
         self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
         self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
@@ -464,7 +543,13 @@ class BlockExitArkGDNLayer(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
 
-        # ---- Lightweight Ark-GDN Side-Adapter (~2% of model params) ----
+        if self.is_sliding_only:
+            # Native O(1) sliding-window layer (e.g. Gemma 3 local layers): no side-adapter needed
+            self.q_norm_rec = None
+            self.k_norm_rec = None
+            return
+
+        # ---- Lightweight Ark-GDN Side-Adapter (~1-2% of model params) ----
         # 1. Low-rank q/k/v adapters (zero-init B so step 0 starts at exact pretrained projections)
         self.q_rec_lora_a = nn.Linear(self.hidden_size, config.gdn_q_lora_rank, bias=False)
         self.q_rec_lora_b = nn.Linear(config.gdn_q_lora_rank, self.q_dim, bias=False)
@@ -659,7 +744,8 @@ class BlockExitArkGDNLayer(nn.Module):
         B, _, _ = x.shape
         H_q, H_kv, G, D = self.num_heads, self.num_kv_heads, self.num_kv_groups, self.head_dim
         S, W, B_span = self.config.sink_tokens, self.config.local_window, self.config.block_span
-        scale = D ** -0.5
+        scale = self.attn_scale
+        gdn_q_scale = D ** -0.5
 
         q_raw = self.q_proj(x)
         k_raw = self.k_proj(x)
@@ -675,9 +761,23 @@ class BlockExitArkGDNLayer(nn.Module):
         k_exp = apply_rope(k_norope, cos, sin)
         q_bh = q_exp.transpose(1, 2)  # [B, H_q, 1, D]
 
+        if self.is_sliding_only:
+            assert self.sliding_window is not None
+            sw = self.sliding_window
+            slot = offset % sw
+            lc.ring_k_exp[:, :, slot, :] = k_exp[:, 0].to(lc.dtype)
+            lc.ring_v[:, :, slot, :] = v[:, 0].to(lc.dtype)
+            lc.ring_count = min(lc.ring_count + 1, sw)
+            k_s = lc.ring_k_exp[:, :, : lc.ring_count, :].repeat_interleave(G, dim=1).float()
+            v_s = lc.ring_v[:, :, : lc.ring_count, :].repeat_interleave(G, dim=1).float()
+            sc = torch.matmul(q_bh.float(), k_s.transpose(-2, -1)) * scale
+            o_bh = torch.matmul(torch.softmax(sc, dim=-1), v_s).to(x.dtype)
+            return self.o_proj(o_bh.transpose(1, 2).reshape(B, 1, self.q_dim))
+
         if force_routing == "all_kv":
+            assert lc.global_kv is not None
             lc.global_kv.append_decode_step(k_exp, v, torch.ones((B, 1, H_kv), device=x.device, dtype=torch.bool))
-            o_bh, _ = lc.global_kv.decode_attention(q_bh)
+            o_bh, _ = lc.global_kv.decode_attention(q_bh, scale=scale)
             return self.o_proj(o_bh.transpose(1, 2).reshape(B, 1, self.q_dim))
 
         # 1. If still inside sink prefix (offset < S), write straight to sink slots!
@@ -797,14 +897,16 @@ class BlockExitArkGDNLayer(nn.Module):
         if force_routing == "window_only":
             o_E, lse_E = o_base, lse_base
         else:
-            o_glob, lse_glob = lc.global_kv.decode_attention(q_bh)
+            assert lc.global_kv is not None
+            o_glob, lse_glob = lc.global_kv.decode_attention(q_bh, scale=scale)
             o_E, lse_E = _merge_two_softmax(o_base, lse_base, o_glob, lse_glob)
 
         # 6. Complementary GDN readout + decayed partition-ratio merge!
         if force_routing in ("window_only", "no_gdn") or float(lc.d_eff.max().item()) <= 1e-6:
             o_merged = o_E
         else:
-            q_norm = F.normalize(q_r[:, 0].float(), p=2, dim=-1) * scale  # [B, H_q, D]
+            assert lc.gdn_state is not None
+            q_norm = F.normalize(q_r[:, 0].float(), p=2, dim=-1) * gdn_q_scale  # [B, H_q, D]
             o_gdn = torch.einsum("bhgd,bhdk->bhgk", q_norm.view(B, H_kv, G, D), lc.gdn_state.float())
             o_gdn_bh = o_gdn.reshape(B, H_q, 1, D) * self.gdn_scale.float()
 
@@ -860,17 +962,35 @@ class BlockExitArkGDNLayer(nn.Module):
         k_bh = k_exp.transpose(1, 2)  # [B, H_kv, T, D]
         v_bh = v.transpose(1, 2)      # [B, H_kv, T, D]
 
+        # Exact frozen sliding-window layer (e.g. Gemma 3 local layers)
+        if self.is_sliding_only:
+            assert self.sliding_window is not None
+            sw = self.sliding_window
+            o_bh = _sliding_window_attention_prefill(
+                q_bh, k_bh, v_bh, sliding_window=sw, scale=self.attn_scale
+            )
+            if lc is not None:
+                ring_start = max(0, T - sw)
+                lc.ring_count = T - ring_start
+                slots = torch.arange(ring_start, T, device=x.device) % sw
+                lc.ring_k_exp[:, :, slots, :] = k_bh[:, :, ring_start:T, :].to(lc.dtype)
+                lc.ring_v[:, :, slots, :] = v_bh[:, :, ring_start:T, :].to(lc.dtype)
+            return self.o_proj(o_bh.transpose(1, 2).reshape(B, T, self.q_dim))
+
         # Dense teacher parity mode (matches untouched HF teacher to floating-point rounding)
         if force_routing == "all_kv":
             if lc is not None:
+                assert lc.global_kv is not None
                 all_keep = torch.ones((B, T, H_kv), device=x.device, dtype=torch.bool)
                 packed = pack_retained_kv(k_exp, v, all_keep)
-                o_bh, _ = packed_causal_attention(q_bh, packed.k_pack, packed.v_pack, packed.frontier)
+                o_bh, _ = packed_causal_attention(
+                    q_bh, packed.k_pack, packed.v_pack, packed.frontier, scale=self.attn_scale
+                )
                 lc.global_kv.append_packed_prefill(packed.k_pack, packed.v_pack, packed.kv_lens)
             else:
                 k_rep = k_bh.repeat_interleave(G, dim=1)
                 v_rep = v_bh.repeat_interleave(G, dim=1)
-                o_bh = F.scaled_dot_product_attention(q_bh, k_rep, v_rep, is_causal=True)
+                o_bh = F.scaled_dot_product_attention(q_bh, k_rep, v_rep, is_causal=True, scale=self.attn_scale)
             return self.o_proj(o_bh.transpose(1, 2).reshape(B, T, self.q_dim))
 
         # 1. O(T * (S + W)) Exact Base Softmax over Sinks U Local(W) + causal win_mid accumulation
@@ -878,6 +998,7 @@ class BlockExitArkGDNLayer(nn.Module):
             q_bh, k_bh, v_bh,
             sink_tokens=S, local_window=W,
             win_min_d=self.config.win_min_d, win_obs_w=self.config.win_obs_window,
+            scale=self.attn_scale,
         )
 
         # 2. Causal write-time router features (k_nov, v_norm, bounded router_proj) over non-sink tokens [S..T)
@@ -936,7 +1057,9 @@ class BlockExitArkGDNLayer(nn.Module):
             packed = pack_retained_kv(k_exp, v, keep_global.transpose(1, 2))
             frontier_delayed = torch.zeros_like(packed.frontier)
             frontier_delayed[:, :, W:] = packed.frontier[:, :, :-W]
-            o_glob, lse_glob = packed_causal_attention(q_bh, packed.k_pack, packed.v_pack, frontier_delayed)
+            o_glob, lse_glob = packed_causal_attention(
+                q_bh, packed.k_pack, packed.v_pack, frontier_delayed, scale=self.attn_scale
+            )
             o_E, lse_E = _merge_two_softmax(o_base, lse_base, o_glob, lse_glob)
 
         # 5. Complementary W-delayed Signed-V GDN over D(t) = {S <= j <= t - W : ~keep_global[j]}
@@ -1035,8 +1158,14 @@ class BlockExitArkGDNBlock(nn.Module):
         super().__init__()
         self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mixer = BlockExitArkGDNLayer(config, layer_idx)
+        self.post_attn_norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if config.use_post_norms else None
+        )
         self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mlp = SwiGLUMLP(config.hidden_size, config.intermediate_size)
+        self.mlp = SwiGLUMLP(config.hidden_size, config.intermediate_size, activation=config.mlp_activation)
+        self.post_mlp_norm = (
+            RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if config.use_post_norms else None
+        )
 
     def forward(
         self,
@@ -1048,7 +1177,7 @@ class BlockExitArkGDNBlock(nn.Module):
         global_kv_budget: float | None = None,
         force_routing: BlockExitForceRouting = "learned",
     ) -> torch.Tensor:
-        x = x + self.mixer(
+        attn_out = self.mixer(
             self.attn_norm(x),
             rotary=rotary,
             cache=cache,
@@ -1056,7 +1185,13 @@ class BlockExitArkGDNBlock(nn.Module):
             global_kv_budget=global_kv_budget,
             force_routing=force_routing,
         )
-        x = x + self.mlp(self.mlp_norm(x))
+        if self.post_attn_norm is not None:
+            attn_out = self.post_attn_norm(attn_out)
+        x = x + attn_out
+        mlp_out = self.mlp(self.mlp_norm(x))
+        if self.post_mlp_norm is not None:
+            mlp_out = self.post_mlp_norm(mlp_out)
+        x = x + mlp_out
         return x
 
 
@@ -1067,13 +1202,35 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.rotary = RotaryEmbedding(config.head_dim, config.max_position_embeddings, config.rope_theta)
+        self.rotary = RotaryEmbedding(
+            config.head_dim,
+            config.max_position_embeddings,
+            config.rope_theta,
+            linear_factor=config.rope_linear_factor,
+        )
+        self.rotary_local = (
+            RotaryEmbedding(config.head_dim, config.max_position_embeddings, config.rope_local_theta)
+            if config.rope_local_theta is not None
+            else None
+        )
         self.layers = nn.ModuleList([BlockExitArkGDNBlock(config, i) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
+        self.register_buffer("_embed_scale", torch.tensor(float(config.embed_scale), dtype=torch.float32), persistent=False)
         self.gradient_checkpointing: bool = False
+
+    def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed_tokens(input_ids)
+        if self.config.embed_scale != 1.0:
+            x = x * self._embed_scale.to(dtype=x.dtype)
+        return x
+
+    def _rotary_for_block(self, blk: BlockExitArkGDNBlock) -> RotaryEmbedding:
+        if blk.mixer.is_sliding_only and self.rotary_local is not None:
+            return self.rotary_local
+        return self.rotary
 
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         self.gradient_checkpointing = bool(enabled)
@@ -1123,15 +1280,17 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         routing_policy: RoutingPolicy = "threshold",
         global_kv_budget: float | None = None,
         force_routing: BlockExitForceRouting = "learned",
+        last_only: bool = False,
     ) -> torch.Tensor:
-        x = self.embed_tokens(input_ids)
+        x = self._embed(input_ids)
         use_ckpt = self.training and self.gradient_checkpointing and cache is None and torch.is_grad_enabled()
         for blk in self.layers:
+            rot = self._rotary_for_block(blk)
             if use_ckpt:
                 x = _grad_checkpoint(
-                    lambda h, _blk=blk: _blk(
+                    lambda h, _blk=blk, _rot=rot: _blk(
                         h,
-                        rotary=self.rotary,
+                        rotary=_rot,
                         cache=None,
                         routing_policy=routing_policy,
                         global_kv_budget=global_kv_budget,
@@ -1143,7 +1302,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             else:
                 x = blk(
                     x,
-                    rotary=self.rotary,
+                    rotary=rot,
                     cache=cache,
                     routing_policy=routing_policy,
                     global_kv_budget=global_kv_budget,
@@ -1151,6 +1310,8 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                 )
         if cache is not None:
             cache.seq_len += input_ids.shape[1]
+        if last_only:
+            x = x[:, -1:, :]
         return self.lm_head(self.norm(x))
 
     @torch.no_grad()
@@ -1180,6 +1341,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                 routing_policy=routing_policy,
                 global_kv_budget=global_kv_budget,
                 force_routing=force_routing,
+                last_only=True,
             )
         next_logits = logits[:, -1, :]
         generated = [input_ids]

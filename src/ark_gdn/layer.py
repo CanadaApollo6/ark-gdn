@@ -82,12 +82,19 @@ class CausalShortConv1d(nn.Module):
 
 
 class RotaryEmbedding(nn.Module):
-    """Standard half-split RoPE matching Hugging Face Llama / Qwen2 / Qwen3."""
+    """Standard half-split RoPE matching Hugging Face Llama / Qwen2 / Qwen3 / Gemma 3."""
 
-    def __init__(self, head_dim: int, max_position_embeddings: int = 8_192, theta: float = 10_000.0) -> None:
+    def __init__(
+        self,
+        head_dim: int,
+        max_position_embeddings: int = 8_192,
+        theta: float = 10_000.0,
+        linear_factor: float = 1.0,
+    ) -> None:
         super().__init__()
         self.head_dim = head_dim
         self.theta = float(theta)
+        self.linear_factor = float(linear_factor)
         inv_freq = 1.0 / (self.theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self._cached_len = 0
@@ -98,7 +105,7 @@ class RotaryEmbedding(nn.Module):
     def _build_cache(self, seq_len: int, device: torch.device) -> None:
         # Always recompute inv_freq in FP32 so .to(bfloat16) never degrades long-context RoPE frequencies.
         inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, device=device, dtype=torch.float32) / self.head_dim))
-        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        t = torch.arange(seq_len, device=device, dtype=torch.float32) / self.linear_factor
         freqs = torch.outer(t, inv_freq)
         emb = torch.cat([freqs, freqs], dim=-1)
         self._cos = emb.cos()
@@ -128,14 +135,19 @@ def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.T
 
 
 class SwiGLUMLP(nn.Module):
-    def __init__(self, hidden_size: int, intermediate_size: int) -> None:
+    def __init__(self, hidden_size: int, intermediate_size: int, activation: str = "silu") -> None:
         super().__init__()
+        if activation not in ("silu", "gelu_pytorch_tanh"):
+            raise ValueError(f"Unsupported MLP activation {activation!r}")
+        self.activation = activation
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        gate = self.gate_proj(x)
+        act = F.gelu(gate, approximate="tanh") if self.activation == "gelu_pytorch_tanh" else F.silu(gate)
+        return self.down_proj(act * self.up_proj(x))
 
 
 @dataclass
