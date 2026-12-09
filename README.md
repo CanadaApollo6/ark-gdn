@@ -63,9 +63,28 @@ The 43-test suite verifies Triton packed causal attention forward and backward p
 
 ## Measured RTX 3090 results
 
-### Path B v2 frozen-backbone side-adapter on `Qwen/Qwen3-0.6B` and `Qwen/Qwen3-1.7B`
+### Path B v2 FineWeb-Edu 4K scaling on `Qwen/Qwen3-1.7B`
 
-Measured on one NVIDIA RTX 3090 (`sm_86`, `S = 4`, `W = 64`, `block_span = 16`, `kv_budget = 10%`, `stage1 = 200` steps, `stage3 = 80 x 4` grad-accum pure-KL steps at `T = 1024`). Both runs used the same held-out local code and markdown evaluation split (train corpus separate from eval files) and an 8-depth verbatim passkey NIAH benchmark at `T = 2000` backed by `BlockExitArkCache` over held-out `src/ark_gdn/*.py` haystacks. On Colab, `scripts/distill_side_adapter.py` defaults to streaming `HuggingFaceFW/fineweb-edu`.
+Measured on one NVIDIA RTX 3090 (`sm_86`, `S = 4`, `W = 64`, `block_span = 16`, `kv_budget = 10%`, `stage1 = 400` steps at `T = 1024`, `stage3 = 250 x 4` grad-accum pure-KL steps at `T = 4096` with `--grad-checkpointing`, `niah_mix_prob = 0.0`, ~4.5M streaming `HuggingFaceFW/fineweb-edu` tokens, `34.42 MiB` / `1.03%` sidecar, `8.18 GiB` peak training VRAM, `38m42s` wall time including eval). Reproducible on any 24 GB GPU with `python scripts/distill_side_adapter.py --model Qwen/Qwen3-1.7B --seq-len 1024 --stage3-seq-len 4096 --grad-checkpointing --stage1-steps 400 --stage3-steps 250 --niah-haystack-glob 'src/ark_gdn/*.py' --niah-lengths 2000 4000 8000`.
+
+| Mode | Global KV | Held-out PPL@1024 | vs Teacher | Held-out PPL@2048 | vs Teacher | Sparse-KV gap removed (1K / 2K) | 2K NIAH | 4K NIAH | 8K NIAH |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `teacher` (untouched HF) | `100.0%` | `17.336` | `1.000x` | `17.417` | `1.000x` | n/a | `8/8` | `8/8` | `8/8` |
+| `window_only` (`S=4, W=64`) | `0.0%` | `20.550` | `1.185x` | `20.581` | `1.182x` | n/a | `0/8` | `0/8` | `0/8` |
+| `no_gdn_topk` (routed KV only) | `10.0%` | `19.365` | `1.117x` | `19.625` | `1.127x` | `0%` / `0%` | `3/8` | `5/8` | `2/8` |
+| `ark_gdn_topk` (KV + signed-V GDN) | `10.0%` | `17.995` | `1.038x` | `17.658` | `1.014x` | `67.5%` / `89.1%` | `4/8` | `6/8` | `4/8` |
+| `ark_gdn_stream` (threshold + GDN) | `9.3%` | `17.924` | `1.034x` | `17.708` | `1.017x` | `71.0%` / `86.8%` | `4/8` | `5/8` | `5/8` |
+| `ark_gdn_elastic15` (same 34.4 MiB file) | `15.0%` | `17.830` | `1.028x` | `17.500` | `1.005x` | `75.7%` / `96.2%` | `6/8` | `7/8` | `5/8` |
+
+Key measured findings from the 4K FineWeb-Edu run:
+
+- **Near-teacher perplexity at 9% to 15% global KV.** Complementary signed-V GDN removes `89.1%` of the sparse-KV PPL gap at 2K (`19.625` to `17.658`, `1.014x` teacher) in `topk` mode and `86.8%` (`17.708`, `1.017x` teacher) in true streaming threshold mode (`9.3%` global KV). Raising the runtime budget of the same `34.42 MiB` file to `15%` reaches `17.500` (`1.005x` teacher, `+0.083` PPL, `96.2%` of the gap removed).
+- **GDN improves multi-length streaming NIAH without synthetic retrieval training.** With `niah_mix_prob = 0.0`, `ark_gdn_topk` and `ark_gdn_stream` both beat `no_gdn_topk` at every evaluated length (`14/24` vs `10/24` across 2K, 4K, and OOD 8K; `ark_gdn_stream` scores `5/8` vs `2/8` at 8K), and elastic `15%` reaches `18/24` (`7/8` at 4K).
+- **Single-GPU 4K training footprint.** With `--grad-checkpointing` and CPU teacher offload, 4K Stage 3 on `Qwen/Qwen3-1.7B` peaks at `8.18 GiB` allocated VRAM on one RTX 3090.
+
+### Path B v2 quick 3-minute local smoke (`Qwen/Qwen3-0.6B` vs `Qwen/Qwen3-1.7B`)
+
+Earlier 3-minute runs on one RTX 3090 (`stage1 = 200`, `stage3 = 80 x 4` at `T = 1024`, ~530K tokens on a held-out local code and markdown split, without `--grad-checkpointing`) comparing model scale:
 
 | Model | Side-adapter size | Peak train VRAM | Train time | Mode | Global KV | PPL@1024 | OOD PPL@2048 | Streaming 2K NIAH |
 | --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: |
@@ -87,7 +106,7 @@ Key measured findings from these two runs:
 - **Complementary signed-V GDN removes 42% to 67% of the sparse-KV PPL gap.** On `Qwen/Qwen3-1.7B`, adding the complementary GDN branch removes 67.2% of the gap at 1K (`5.337` to `4.373`, `-0.964`, `1.12x` teacher) and 60.4% at OOD 2K (`4.961` to `3.884`, `-1.077`, `1.22x` teacher), while improving 2K NIAH from `3/8` to `4/8`. On `Qwen/Qwen3-0.6B`, GDN removes 43.5% at 1K and 41.8% at OOD 2K (`5.654` to `4.737`, `-0.917`) while matching `no_gdn_topk` at `6/8` on 2K NIAH.
 - **Scaling improves both efficiency and quality.** Moving from `0.6B` to `1.7B` halves relative side-adapter size (`2.01%` to `1.03%`) and narrows the streaming PPL gap to teacher (`1.24x` to `1.12x` at 1K, `1.38x` to `1.23x` at OOD 2K).
 - **Single-GPU training footprint.** Offloading the HF teacher to CPU during training keeps peak VRAM at `8.34 GiB` (`0.6B`) and `11.28 GiB` (`1.7B`) without checkpointing at `T = 1024`. Enabling `--grad-checkpointing` drops `0.6B` peak VRAM to `3.91 GiB` even at `--stage3-seq-len 2048`.
-- **Remaining gap for larger training runs.** These 3-minute runs process ~530K tokens at `T = 1024` (204.8K Stage 1 + 327.7K Stage 3). Closing the remaining NIAH gap (`3/8 to 6/8` vs `8/8` teacher) on FineWeb-Edu plus longer-context (`T = 2048 to 4096`) Stage 3 training on Colab A100/H100 is the next scaling step.
+- **Next scaling experiments.** Testing `--niah-mix-prob 0.10` A/B runs on `Qwen/Qwen3-1.7B` and `Qwen/Qwen3-4B`, plus cross-family validation on Gemma models, are the next experiments before porting the fused `BlockExitArkGDN` decode kernel into M3TiS.
 
 ### BlockExitArkCache real VRAM and attention-kernel latency vs fair GQA dense KV
 
