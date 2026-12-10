@@ -327,6 +327,9 @@ def _validate_resume_state(
     router_sem_mode: str | None = None,
     router_sem_scale: float | None = None,
     router_hnov_scale: float | None = None,
+    load_in_4bit: bool | None = None,
+    moe_int4: bool | None = None,
+    legacy_report: dict | None = None,
 ) -> None:
     checks = [
         ("teacher_model", model_id),
@@ -349,10 +352,34 @@ def _validate_resume_state(
         checks.append(("router_sem_scale", router_sem_scale))
     if router_hnov_scale is not None:
         checks.append(("router_hnov_scale", router_hnov_scale))
+    if load_in_4bit is not None:
+        checks.append(("load_in_4bit", bool(load_in_4bit)))
+    if moe_int4 is not None:
+        checks.append(("moe_int4", bool(moe_int4)))
+    report_matches = (
+        legacy_report is not None
+        and saved.get("stage") == "done"
+        and saved.get("teacher_model") is not None
+        and saved.get("seq_len") is not None
+        and saved.get("stage3_seq_len") is not None
+        and legacy_report.get("teacher_model") == saved.get("teacher_model")
+        and legacy_report.get("seq_len") == saved.get("seq_len")
+        and legacy_report.get("stage3_seq_len") == saved.get("stage3_seq_len")
+    )
     for key, cur_val in checks:
         if key not in saved or saved[key] is None:
-            continue
-        prev_val = saved[key]
+            if (
+                key in ("load_in_4bit", "moe_int4")
+                and report_matches
+                and legacy_report is not None
+                and key in legacy_report
+                and legacy_report[key] is not None
+            ):
+                prev_val = bool(legacy_report[key])
+            else:
+                continue
+        else:
+            prev_val = saved[key]
         mismatch = (
             abs(float(prev_val) - float(cur_val)) > 1e-6
             if isinstance(cur_val, float)
@@ -385,9 +412,29 @@ def eval_ppl(model, batches: list[torch.Tensor], device: torch.device, amp_dtype
     return math.exp(min(sum(losses) / max(len(losses), 1), 20.0))
 
 
-def _load_hf_teacher(model_id: str, dtype: torch.dtype, *, load_in_4bit: bool = False):
+def _load_hf_teacher(
+    model_id: str,
+    dtype: torch.dtype,
+    *,
+    load_in_4bit: bool = False,
+    moe_int4: bool = False,
+):
     import importlib.util
     from transformers import AutoModelForCausalLM
+
+    from ark_gdn.distill import load_hf_moe_int4_streaming
+
+    if load_in_4bit and moe_int4:
+        raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
+
+    if moe_int4:
+        target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model, n_q = load_hf_moe_int4_streaming(model_id, dtype=dtype, device=target_dev, group_size=32)
+        print(
+            f"Stream-loaded {model_id} and quantized {n_q} frozen 3D MoE expert layers to symmetric INT4 (gs=32) on {target_dev}.",
+            flush=True,
+        )
+        return model
 
     has_accelerate = importlib.util.find_spec("accelerate") is not None
     kw: dict = {"dtype": dtype}
@@ -496,6 +543,11 @@ def main() -> None:
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--grad-checkpointing", action="store_true", help="Enable activation checkpointing during Stage 3 to cut VRAM ~4x at 2K-4K")
     p.add_argument("--load-in-4bit", action="store_true", help="Load frozen backbone in 4-bit NF4 (bitsandbytes) to distill 8B-14B+ models on a 24 GB GPU")
+    p.add_argument(
+        "--moe-int4",
+        action="store_true",
+        help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/linear_attention/lm_head in BF16 (fits 35B MoE in ~20.5 GB VRAM)",
+    )
     p.add_argument("--sink-tokens", type=int, default=4)
     p.add_argument("--local-window", type=int, default=64)
     p.add_argument("--block-span", type=int, default=16)
@@ -549,22 +601,21 @@ def main() -> None:
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     if args.load_in_4bit and device.type != "cuda":
         raise ValueError("--load-in-4bit requires CUDA")
-
-    print(
-        f"Loading frozen teacher {args.model} ({'4-bit NF4 -> ' if args.load_in_4bit else ''}{dtype}, device={device})...",
-        flush=True,
-    )
-    tok = AutoTokenizer.from_pretrained(args.model)
-    teacher = _load_hf_teacher(args.model, dtype=dtype, load_in_4bit=args.load_in_4bit).eval()
-    for param in teacher.parameters():
-        param.requires_grad_(False)
-    if not args.load_in_4bit and not hasattr(teacher, "hf_device_map"):
-        teacher.to(device)
+    if args.load_in_4bit and args.moe_int4:
+        raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
 
     s1_start = 0
     s3_start = 0
     if args.resume and state_file.exists():
         saved = json.loads(state_file.read_text())
+        report_file = out_dir / "side_adapter_report.json"
+        legacy_report = None
+        if (
+            saved.get("stage") == "done"
+            and report_file.is_file()
+            and report_file.stat().st_mtime_ns >= state_file.stat().st_mtime_ns
+        ):
+            legacy_report = json.loads(report_file.read_text())
         _validate_resume_state(
             saved,
             model_id=args.model,
@@ -580,9 +631,26 @@ def main() -> None:
             router_sem_mode=args.router_sem_mode,
             router_sem_scale=router_sem_scale,
             router_hnov_scale=router_hnov_scale,
+            load_in_4bit=args.load_in_4bit,
+            moe_int4=args.moe_int4,
+            legacy_report=legacy_report,
         )
         s1_start = min(int(saved.get("stage1_step", 0)), args.stage1_steps)
         s3_start = min(int(saved.get("stage3_step", 0)), args.stage3_steps)
+
+    q_tag = "4-bit NF4 -> " if args.load_in_4bit else ("MoE INT4-gs32 -> " if args.moe_int4 else "")
+    print(
+        f"Loading frozen teacher {args.model} ({q_tag}{dtype}, device={device})...",
+        flush=True,
+    )
+    tok = AutoTokenizer.from_pretrained(args.model)
+    teacher = _load_hf_teacher(
+        args.model, dtype=dtype, load_in_4bit=args.load_in_4bit, moe_int4=args.moe_int4
+    ).eval()
+    for param in teacher.parameters():
+        param.requires_grad_(False)
+    if not args.load_in_4bit and not args.moe_int4 and not hasattr(teacher, "hf_device_map"):
+        teacher.to(device)
 
     # Build train / eval / calibration streams
     hf_tok_iter: Iterator[int] | None = None
@@ -760,6 +828,8 @@ def main() -> None:
                 "kv_budget": args.kv_budget,
                 "batch_size": args.batch_size,
                 "grad_accum": args.grad_accum,
+                "load_in_4bit": bool(args.load_in_4bit),
+                "moe_int4": bool(args.moe_int4),
             },
         )
 
@@ -841,6 +911,8 @@ def main() -> None:
             "kv_budget": args.kv_budget,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
+            "load_in_4bit": bool(args.load_in_4bit),
+            "moe_int4": bool(args.moe_int4),
         },
     )
     ad_file = out_path / "ark_gdn_adapter.safetensors"
@@ -865,6 +937,7 @@ def main() -> None:
         "router_sem_scale": student.config.router_sem_scale,
         "router_hnov_scale": student.config.router_hnov_scale,
         "load_in_4bit": args.load_in_4bit,
+        "moe_int4": args.moe_int4,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,

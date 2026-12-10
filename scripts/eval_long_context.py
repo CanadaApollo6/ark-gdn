@@ -17,11 +17,16 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import sys
 import time
 from pathlib import Path
 
 import torch
 from transformers import AutoTokenizer
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from ark_gdn.distill import convert_hf_to_block_exit_adapter, load_side_adapter
 from scripts.distill_side_adapter import _load_hf_teacher, iter_hf_tokens
@@ -195,6 +200,7 @@ def main() -> None:
     p.add_argument("--haystack-glob", nargs="+", default=["src/ark_gdn/*.py"], help="Local text/code files for haystack filler")
     p.add_argument("--fineweb-haystack", action="store_true", help="Use FineWeb-Edu prose instead of local code glob")
     p.add_argument("--load-in-4bit", action="store_true", help="Load frozen backbone in 4-bit NF4 (bitsandbytes) for 8B-14B+ eval on 24 GB GPUs")
+    p.add_argument("--moe-int4", action="store_true", help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/lm_head in BF16")
     p.add_argument("--out", default=None, help="Optional JSON output path")
     args = p.parse_args()
 
@@ -204,10 +210,13 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
-    print(f"Loading {model_id} + side-adapter {ad_dir} ({'4-bit NF4 ' if args.load_in_4bit else ''}{dtype})...", flush=True)
+    q_tag = "4-bit NF4 " if args.load_in_4bit else ("MoE INT4-gs32 " if args.moe_int4 else "")
+    print(f"Loading {model_id} + side-adapter {ad_dir} ({q_tag}{dtype})...", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id)
-    teacher = _load_hf_teacher(model_id, dtype=dtype, load_in_4bit=args.load_in_4bit).eval()
-    if not args.load_in_4bit and not hasattr(teacher, "hf_device_map"):
+    teacher = _load_hf_teacher(
+        model_id, dtype=dtype, load_in_4bit=args.load_in_4bit, moe_int4=args.moe_int4
+    ).eval()
+    if not args.load_in_4bit and not args.moe_int4 and not hasattr(teacher, "hf_device_map"):
         teacher.to(device)
     conv_kw: dict = {"share_backbone": True}
     for k in (

@@ -90,8 +90,13 @@ def packed_causal_attention_ref(
     log_f_q: torch.Tensor | None = None,
     log_f_pack: torch.Tensor | None = None,
     scale: float | None = None,
+    q_chunk: int = 64,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact FP32 reference for packed causal attention returning (o_exp, lse_exp).
+
+    Chunks over query positions with zero-copy GQA broadcasting so long-context
+    prefill (e.g. T=32K at head_dim=256) uses O(q_chunk * N) transient memory
+    instead of materializing a dense [B, H_q, T, N] score matrix.
 
     Args:
         q:          [B, H_q, T, D]
@@ -101,6 +106,7 @@ def packed_causal_attention_ref(
         log_f_q:    optional [B, H_kv, T] float32 cumulative log-forget at query positions
         log_f_pack: optional [B, H_kv, N] float32 cumulative log-forget at packed slots
         scale:      optional attention scale (default 1/sqrt(D))
+        q_chunk:    query chunk size for bounded-memory evaluation
 
     Returns:
         o_exp:   [B, H_q, T, D] same dtype as q (0 where frontier == 0)
@@ -113,40 +119,80 @@ def packed_causal_attention_ref(
     if scale is None:
         scale = D ** -0.5
 
-    if N == 0:
+    if N == 0 or T == 0:
         o = torch.zeros_like(q)
         lse = torch.full((B, H_q, T), -math.inf, device=q.device, dtype=torch.float32)
         return o, lse
 
-    k_rep = k_pack.repeat_interleave(G, dim=1).float()
-    v_rep = v_pack.repeat_interleave(G, dim=1).float()
-    front_rep = frontier.repeat_interleave(G, dim=1)  # [B, H_q, T]
-
-    scores = torch.matmul(q.float(), k_rep.transpose(-2, -1)) * scale  # [B, H_q, T, N]
-    if log_f_q is not None and log_f_pack is not None:
-        lf_q = log_f_q.repeat_interleave(G, dim=1).float().unsqueeze(-1)
-        lf_k = log_f_pack.repeat_interleave(G, dim=1).float().unsqueeze(-2)
-        scores = scores + (lf_q - lf_k)
-
-    slot_ids = torch.arange(N, device=q.device, dtype=torch.int32).view(1, 1, 1, N)
-    causal = slot_ids < front_rep.unsqueeze(-1)  # [B, H_q, T, N]
-    has_any = front_rep > 0                      # [B, H_q, T]
-
-    masked = scores.masked_fill(~causal, -math.inf)
-    # Safe logsumexp without NaN on all-(-inf) rows
-    safe_scores = torch.where(has_any.unsqueeze(-1), masked, torch.zeros_like(masked))
-    row_max = safe_scores.max(dim=-1, keepdim=True).values
-    exp_s = torch.where(causal, torch.exp(safe_scores - row_max), torch.zeros_like(safe_scores))
-    denom = exp_s.sum(dim=-1, keepdim=True)
-    probs = torch.where(has_any.unsqueeze(-1), exp_s / denom.clamp_min(1e-30), torch.zeros_like(exp_s))
-
-    o = torch.matmul(probs, v_rep).to(q.dtype)
-    lse = torch.where(
-        has_any,
-        row_max.squeeze(-1) + torch.log(denom.squeeze(-1).clamp_min(1e-30)),
-        torch.full_like(row_max.squeeze(-1), -math.inf),
+    has_decay = log_f_q is not None and log_f_pack is not None
+    need_grad = torch.is_grad_enabled() and (
+        q.requires_grad
+        or k_pack.requires_grad
+        or v_pack.requires_grad
+        or (has_decay and (log_f_q.requires_grad or log_f_pack.requires_grad))
     )
-    return o, lse
+    k_f = k_pack.float()  # [B, H_kv, N, D]
+    v_f = v_pack.float()  # [B, H_kv, N, D]
+    lf_k_all = log_f_pack.float() if has_decay else None
+    step = max(1, int(q_chunk))
+
+    if not need_grad:
+        o_out = torch.empty_like(q)
+        lse_out = torch.empty((B, H_q, T), device=q.device, dtype=torch.float32)
+    else:
+        o_chunks: list[torch.Tensor] = []
+        lse_chunks: list[torch.Tensor] = []
+
+    for q0 in range(0, T, step):
+        q1 = min(q0 + step, T)
+        c_len = q1 - q0
+        f_c = frontier[:, :, q0:q1]  # [B, H_kv, C]
+        k_end = min(int(f_c.max().item()), N)
+        if k_end <= 0 and not need_grad:
+            o_out[:, :, q0:q1, :].zero_()
+            lse_out[:, :, q0:q1].fill_(-math.inf)
+            continue
+
+        k_eff = max(k_end, 1)
+        # Flatten (G, c_len) into one matmul dim per KV head so K/V are never broadcast-cloned across G.
+        q_c = q[:, :, q0:q1, :].reshape(B, H_kv, G * c_len, D).float()
+        k_c = k_f[:, :, :k_eff, :]  # [B, H_kv, k_eff, D]
+        v_c = v_f[:, :, :k_eff, :]  # [B, H_kv, k_eff, D]
+        scores = (torch.matmul(q_c, k_c.transpose(-2, -1)) * scale).view(B, H_kv, G, c_len, k_eff)
+        if has_decay:
+            assert log_f_q is not None and lf_k_all is not None
+            lf_qc = log_f_q[:, :, q0:q1].float().view(B, H_kv, 1, c_len, 1)
+            lf_kc = lf_k_all[:, :, :k_eff].view(B, H_kv, 1, 1, k_eff)
+            scores = scores + (lf_qc - lf_kc)
+
+        slot_ids = torch.arange(k_eff, device=q.device, dtype=torch.int32).view(1, 1, 1, 1, k_eff)
+        causal = slot_ids < f_c.view(B, H_kv, 1, c_len, 1)  # [B, H_kv, 1, C, k_eff]
+        has_any = (f_c > 0).view(B, H_kv, 1, c_len, 1)      # [B, H_kv, 1, C, 1]
+
+        masked = scores.masked_fill(~causal, -math.inf)
+        safe_scores = torch.where(has_any, masked, torch.zeros_like(masked))
+        row_max = safe_scores.max(dim=-1, keepdim=True).values
+        exp_s = torch.where(causal, torch.exp(safe_scores - row_max), torch.zeros_like(safe_scores))
+        denom = exp_s.sum(dim=-1, keepdim=True)
+        probs = torch.where(has_any, exp_s / denom.clamp_min(1e-30), torch.zeros_like(exp_s))
+
+        o_c = torch.matmul(probs.reshape(B, H_kv, G * c_len, k_eff), v_c).reshape(B, H_q, c_len, D).to(q.dtype)
+        lse_c = torch.where(
+            has_any.squeeze(-1).expand(B, H_kv, G, c_len),
+            row_max.squeeze(-1) + torch.log(denom.squeeze(-1).clamp_min(1e-30)),
+            torch.full((B, H_kv, G, c_len), -math.inf, device=q.device, dtype=torch.float32),
+        ).reshape(B, H_q, c_len)
+
+        if not need_grad:
+            o_out[:, :, q0:q1, :] = o_c
+            lse_out[:, :, q0:q1] = lse_c
+        else:
+            o_chunks.append(o_c)
+            lse_chunks.append(lse_c)
+
+    if not need_grad:
+        return o_out, lse_out
+    return torch.cat(o_chunks, dim=2), torch.cat(lse_chunks, dim=2)
 
 
 # ---------------------------------------------------------------------------

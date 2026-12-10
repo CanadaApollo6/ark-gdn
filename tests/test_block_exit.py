@@ -1173,3 +1173,440 @@ def test_qwen35_dense_for_causal_lm_step0_and_streaming(tmp_path) -> None:
         ]
         stream_logits = torch.cat(dec, dim=1)
         assert (full_logits - stream_logits).abs().max().item() < 5e-4
+
+
+def test_int4_frozen_moe_experts_forward_backward_and_stage3(tmp_path) -> None:
+    """Int4FrozenMoeExperts matches dequantized reference in forward & backward and trains cleanly in Stage 3."""
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeExperts
+
+    from ark_gdn.distill import (
+        Int4FrozenMoeExperts,
+        _dequant_int4_3d,
+        load_hf_moe_int4_streaming,
+        quantize_moe_experts_int4,
+        stage1_block_exit_transfer,
+        stage3_block_exit_kl_recovery,
+    )
+
+    torch.manual_seed(7)
+    cfg = Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=64,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        rope_parameters={"rope_type": "default", "rope_theta": 1_000_000.0, "partial_rotary_factor": 0.25},
+        tie_word_embeddings=True,
+    )
+
+    # 1. Exact forward/backward parity vs dequantized reference + close match to BF16 original
+    ref_exp = Qwen3_5MoeExperts(cfg).to(DEVICE, dtype=torch.float32)
+    with torch.no_grad():
+        ref_exp.gate_up_proj.normal_(0.0, 0.05)
+        ref_exp.down_proj.normal_(0.0, 0.05)
+    q_exp = Int4FrozenMoeExperts.from_bf16_module(ref_exp, device=DEVICE, group_size=32, chunk_experts=4)
+
+    # Build exact dequantized FP32 reference module
+    deq_exp = Qwen3_5MoeExperts(cfg).to(DEVICE, dtype=torch.float32)
+    with torch.no_grad():
+        deq_exp.gate_up_proj.copy_(_dequant_int4_3d(q_exp.gu_q, q_exp.gu_s, 32).float())
+        deq_exp.down_proj.copy_(_dequant_int4_3d(q_exp.dn_q, q_exp.dn_s, 32).float())
+
+    h0 = torch.randn(32, 128, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    h1 = h0.detach().clone().requires_grad_(True)
+    idx = torch.randint(0, 8, (32, 2), device=DEVICE)
+    wts = torch.softmax(torch.randn(32, 2, device=DEVICE), dim=-1)
+    w0 = wts.detach().clone().requires_grad_(True)
+    w1 = wts.detach().clone().requires_grad_(True)
+
+    y_q = q_exp(h0, idx, w0)
+    y_deq = deq_exp(h1, idx, w1)
+    with torch.no_grad():
+        y_orig = ref_exp(h0.detach(), idx, wts)
+    cos_orig = torch.nn.functional.cosine_similarity(y_q.detach().flatten(), y_orig.flatten(), dim=0).item()
+    assert cos_orig > 0.985, f"INT4 expert cosine too low vs original: {cos_orig}"
+    assert (y_q - y_deq).abs().max().item() < 1e-5
+
+    grad_out = torch.randn_like(y_q)
+    y_q.backward(grad_out)
+    y_deq.backward(grad_out)
+    assert h0.grad is not None and h1.grad is not None
+    assert w0.grad is not None and w1.grad is not None
+    assert (h0.grad - h1.grad).abs().max().item() < 1e-5
+    assert (w0.grad - w1.grad).abs().max().item() < 1e-5
+
+    # Repeated BF16 calls must be bit-exact deterministic (no CUDA BF16 index_add_ atomicAdd drift).
+    with torch.no_grad():
+        h_bf = h0.detach().to(torch.bfloat16)
+        w_bf = wts.to(torch.bfloat16)
+        y_ref_bf = q_exp(h_bf, idx, w_bf)
+        for _ in range(5):
+            assert torch.equal(y_ref_bf, q_exp(h_bf, idx, w_bf))
+
+    # S4: FP32 inputs under CUDA BF16 autocast preserve forward autocast context in backward.
+    if DEVICE.type == "cuda":
+        ha0 = h0.detach().clone().requires_grad_(True)
+        ha1 = h0.detach().clone().requires_grad_(True)
+        wa0 = wts.detach().clone().requires_grad_(True)
+        wa1 = wts.detach().clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ya_q = q_exp(ha0, idx, wa0)
+            ya_deq = deq_exp(ha1, idx, wa1)
+        assert (ya_q.float() - ya_deq.float()).abs().max().item() < 1e-4
+        ya_q.backward(grad_out.to(ya_q.dtype))
+        ya_deq.backward(grad_out.to(ya_deq.dtype))
+        assert ha0.grad is not None and ha1.grad is not None
+        assert wa0.grad is not None and wa1.grad is not None
+        assert (ha0.grad - ha1.grad).abs().max().item() < 1e-4
+        assert (wa0.grad - wa1.grad).abs().max().item() < 1e-4
+
+    # 2. Streaming shard-by-shard INT4 loader matches in-memory quantize_moe_experts_int4 bit-for-bit
+    hf_teacher = Qwen3_5MoeForCausalLM(cfg).eval()
+    ckpt_dir = tmp_path / "moe_ckpt"
+    hf_teacher.save_pretrained(ckpt_dir)
+    streamed_teacher, n_sq = load_hf_moe_int4_streaming(
+        str(ckpt_dir), dtype=torch.float32, device=DEVICE, group_size=32, chunk_experts=4
+    )
+    assert n_sq == 4
+    n_q = quantize_moe_experts_int4(hf_teacher, device=DEVICE, group_size=32, chunk_experts=4)
+    assert n_q == 4
+    assert all(isinstance(blk.mlp.experts, Int4FrozenMoeExperts) for blk in hf_teacher.model.layers)
+    ids_check = torch.randint(0, 256, (1, 32), device=DEVICE)
+    with torch.no_grad():
+        assert torch.allclose(hf_teacher(ids_check).logits, streamed_teacher(ids_check).logits, atol=1e-5, rtol=1e-5)
+    del streamed_teacher
+
+    # S5: Out-of-range split expert ID must fail instead of silently leaving an expert uninitialized.
+    from safetensors.torch import load_file, save_file
+
+    bad_dir = tmp_path / "moe_bad_split"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text((ckpt_dir / "config.json").read_text())
+    sd = load_file(str(ckpt_dir / "model.safetensors"))
+    bad_key = "model.layers.0.mlp.experts.1.gate_proj.weight"
+    if bad_key in sd:
+        sd["model.layers.0.mlp.experts.8.gate_proj.weight"] = sd.pop(bad_key)
+        save_file(sd, str(bad_dir / "model.safetensors"))
+        with pytest.raises(ValueError, match="out-of-range expert index"):
+            load_hf_moe_int4_streaming(str(bad_dir), dtype=torch.float32, device=DEVICE, group_size=32, chunk_experts=4)
+
+    student = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+        share_backbone=True,
+    )
+    assert len(student.adapter_state_dict()) > 0
+    batches = [torch.randint(0, 256, (1, 48), device=DEVICE) for _ in range(3)]
+    m1 = stage1_block_exit_transfer(student, batches, lr=1e-3, max_steps=2)
+    assert math.isfinite(m1.end_loss)
+    student.set_gradient_checkpointing(True)
+    m3 = stage3_block_exit_kl_recovery(student, batches, teacher=None, lr=1e-3, max_steps=2, grad_accum=1)
+    student.set_gradient_checkpointing(False)
+    assert math.isfinite(m3.end_loss)
+
+
+def test_packed_causal_attention_d256_chunked_parity_and_32k_memory() -> None:
+    """S1: Chunked D=256 packed_causal_attention matches unchunked ref (fwd+bwd) and fits 32K in <2 GiB."""
+    from ark_gdn.packed_attn import packed_causal_attention, packed_causal_attention_ref
+
+    torch.manual_seed(17)
+    B, H_q, H_kv, T, N, D = 1, 8, 2, 192, 64, 256
+    q = torch.randn(B, H_q, T, D, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    k = torch.randn(B, H_kv, N, D, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    v = torch.randn(B, H_kv, N, D, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    frontier = torch.linspace(0, N, T, device=DEVICE).to(torch.int32).view(1, 1, T).expand(B, H_kv, T).contiguous()
+    lf_q = -torch.rand(B, H_kv, T, device=DEVICE, dtype=torch.float32).cumsum(dim=-1)
+    lf_k = -torch.rand(B, H_kv, N, device=DEVICE, dtype=torch.float32).cumsum(dim=-1)
+
+    o_chunk, lse_chunk = packed_causal_attention_ref(q, k, v, frontier, lf_q, lf_k, q_chunk=32)
+    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    o_full, lse_full = packed_causal_attention_ref(q2, k2, v2, frontier, lf_q, lf_k, q_chunk=T)
+    assert (o_chunk - o_full).abs().max().item() < 1e-5
+    finite = torch.isfinite(lse_full)
+    assert torch.equal(torch.isfinite(lse_chunk), finite)
+    assert (lse_chunk[finite] - lse_full[finite]).abs().max().item() < 1e-5
+
+    g_o = torch.randn_like(o_chunk)
+    (o_chunk * g_o).sum().backward()
+    (o_full * g_o).sum().backward()
+    assert (q.grad - q2.grad).abs().max().item() < 1e-4
+    assert (k.grad - k2.grad).abs().max().item() < 1e-4
+    assert (v.grad - v2.grad).abs().max().item() < 1e-4
+
+    # R2-3: All-zero frontier with nonempty packed KV stays differentiable with zero gradients.
+    qz = torch.randn(1, 4, 16, 256, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    kz = torch.randn(1, 2, 1, 256, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    vz = torch.randn(1, 2, 1, 256, device=DEVICE, dtype=torch.float32, requires_grad=True)
+    fz = torch.zeros((1, 2, 16), device=DEVICE, dtype=torch.int32)
+    oz, lsez = packed_causal_attention_ref(qz, kz, vz, fz, q_chunk=8)
+    assert (oz == 0).all() and torch.isneginf(lsez).all()
+    oz.sum().backward()
+    assert qz.grad is not None and (qz.grad == 0).all()
+    assert kz.grad is not None and (kz.grad == 0).all()
+    assert vz.grad is not None and (vz.grad == 0).all()
+
+    # Ornith-1.5-35B-A3B geometry at T=32,000 for BOTH all_kv (N=32K) and 15% retention (N=4.8K)
+    if DEVICE.type == "cuda":
+        with torch.no_grad():
+            T32 = 32_000
+            q32 = torch.randn(1, 16, T32, 256, device=DEVICE, dtype=torch.bfloat16)
+            for n_ret in (4_800, T32):
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(DEVICE)
+                base_mem = torch.cuda.memory_allocated(DEVICE)
+                k32 = torch.randn(1, 2, n_ret, 256, device=DEVICE, dtype=torch.bfloat16)
+                v32 = torch.randn(1, 2, n_ret, 256, device=DEVICE, dtype=torch.bfloat16)
+                fr32 = torch.linspace(1, n_ret, T32, device=DEVICE).to(torch.int32).view(1, 1, T32).expand(1, 2, T32)
+                o32, lse32 = packed_causal_attention(q32, k32, v32, fr32)
+                peak_delta_gib = (torch.cuda.max_memory_allocated(DEVICE) - base_mem) / (1024 ** 3)
+                assert o32.shape == q32.shape and torch.isfinite(o32).all() and torch.isfinite(lse32).all()
+                assert peak_delta_gib < 2.0, f"32K D=256 (N={n_ret}) used {peak_delta_gib:.2f} GiB (>2.0 GiB)"
+                del k32, v32, fr32, o32, lse32
+
+
+def test_resume_validates_moe_int4_and_eval_script_help(tmp_path) -> None:
+    """S2, S3, S6, R2-1, R2-2: precision validation, legacy NF4 recovery, pre-load check, and gs=32 default."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from ark_gdn.distill import _pack_int4_3d
+
+    # S6: helper default group_size is 32
+    pq, sc = _pack_int4_3d(torch.ones(1, 1, 32))
+    assert pq.shape == (1, 1, 16) and sc.shape == (1, 1, 1)
+
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("distill_side_adapter", repo / "scripts" / "distill_side_adapter.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    saved = {
+        "teacher_model": "ornith-ai/Ornith-1.5-35B-A3B",
+        "seq_len": 1024,
+        "stage3_seq_len": 4096,
+        "niah_mix_prob": 0.15,
+        "kv_budget": 0.15,
+        "batch_size": 1,
+        "grad_accum": 4,
+        "load_in_4bit": False,
+        "moe_int4": True,
+    }
+    mod._validate_resume_state(
+        saved,
+        model_id="ornith-ai/Ornith-1.5-35B-A3B",
+        seq_len=1024,
+        stage3_seq_len=4096,
+        niah_mix_prob=0.15,
+        kv_budget=0.15,
+        batch_size=1,
+        grad_accum=4,
+        load_in_4bit=False,
+        moe_int4=True,
+    )
+    with pytest.raises(ValueError, match="moe_int4 mismatch"):
+        mod._validate_resume_state(
+            saved,
+            model_id="ornith-ai/Ornith-1.5-35B-A3B",
+            seq_len=1024,
+            stage3_seq_len=4096,
+            niah_mix_prob=0.15,
+            kv_budget=0.15,
+            batch_size=1,
+            grad_accum=4,
+            load_in_4bit=False,
+            moe_int4=False,
+        )
+
+    # R2-1: legacy NF4 checkpoint without train_state precision keys recovers load_in_4bit from matching done report
+    legacy_saved = {k: v for k, v in saved.items() if k not in ("load_in_4bit", "moe_int4")}
+    legacy_saved["teacher_model"] = "Qwen/Qwen3-14B"
+    legacy_saved["stage"] = "done"
+    legacy_report = {"teacher_model": "Qwen/Qwen3-14B", "seq_len": 1024, "stage3_seq_len": 4096, "load_in_4bit": True}
+    mod._validate_resume_state(
+        legacy_saved,
+        model_id="Qwen/Qwen3-14B",
+        seq_len=1024,
+        stage3_seq_len=4096,
+        niah_mix_prob=0.15,
+        kv_budget=0.15,
+        batch_size=1,
+        grad_accum=4,
+        load_in_4bit=True,
+        moe_int4=False,
+        legacy_report=legacy_report,
+    )
+    with pytest.raises(ValueError, match="load_in_4bit mismatch"):
+        mod._validate_resume_state(
+            legacy_saved,
+            model_id="Qwen/Qwen3-14B",
+            seq_len=1024,
+            stage3_seq_len=4096,
+            niah_mix_prob=0.15,
+            kv_budget=0.15,
+            batch_size=1,
+            grad_accum=4,
+            load_in_4bit=False,
+            moe_int4=False,
+            legacy_report=legacy_report,
+        )
+    # In-progress legacy checkpoint in a reused dir with an older BF16 report must preserve caller's NF4 flag
+    in_prog_legacy = dict(legacy_saved, stage="stage1", stage1_step=50)
+    stale_bf16_report = {"teacher_model": "Qwen/Qwen3-14B", "seq_len": 1024, "stage3_seq_len": 4096, "load_in_4bit": False}
+    mod._validate_resume_state(
+        in_prog_legacy,
+        model_id="Qwen/Qwen3-14B",
+        seq_len=1024,
+        stage3_seq_len=4096,
+        niah_mix_prob=0.15,
+        kv_budget=0.15,
+        batch_size=1,
+        grad_accum=4,
+        load_in_4bit=True,
+        moe_int4=False,
+        legacy_report=stale_bf16_report,
+    )
+    # CLI checks with an NF4 legacy report and default BF16 caller (works identically on CPU and CUDA):
+    # 1) Fresh complete NF4 report rejects BF16 resume before teacher load.
+    # 2) 1-second-older NF4 report is ignored and reaches teacher load.
+    # 3) Fresh NF4 report missing sequence lengths is ignored and reaches teacher load.
+    import os
+
+    fake_model = str(tmp_path / "nonexistent_legacy_model")
+    base_cli = [
+        sys.executable,
+        str(repo / "scripts" / "distill_side_adapter.py"),
+        "--model",
+        fake_model,
+        "--seq-len",
+        "1024",
+        "--stage3-seq-len",
+        "4096",
+        "--niah-mix-prob",
+        "0.15",
+        "--kv-budget",
+        "0.15",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "4",
+        "--resume",
+    ]
+    complete_nf4_report = {
+        "teacher_model": fake_model,
+        "seq_len": 1024,
+        "stage3_seq_len": 4096,
+        "load_in_4bit": True,
+    }
+    incomplete_nf4_report = {"teacher_model": fake_model, "load_in_4bit": True}
+    done_legacy_state = dict(legacy_saved, teacher_model=fake_model, stage="done")
+
+    base_ns = 1_700_001_000_000_000_000
+    for name, rep_obj, rep_mtime_ns, expect_reject in (
+        ("fresh_complete", complete_nf4_report, base_ns, True),
+        ("older_1ns", complete_nf4_report, base_ns - 1, False),
+        ("older_1s", complete_nf4_report, base_ns - 1_000_000_000, False),
+        ("fresh_incomplete", incomplete_nf4_report, base_ns, False),
+    ):
+        case_dir = tmp_path / f"legacy_{name}"
+        case_dir.mkdir()
+        st_p = case_dir / "train_state.json"
+        rep_p = case_dir / "side_adapter_report.json"
+        st_p.write_text(json.dumps(done_legacy_state))
+        rep_p.write_text(json.dumps(rep_obj))
+        os.utime(st_p, ns=(base_ns, base_ns))
+        os.utime(rep_p, ns=(rep_mtime_ns, rep_mtime_ns))
+        proc_case = subprocess.run(
+            [*base_cli, "--out-dir", str(case_dir)],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if expect_reject:
+            assert "load_in_4bit mismatch" in proc_case.stderr, f"{name}: {proc_case.stderr}"
+            assert "Loading frozen teacher" not in proc_case.stdout
+        else:
+            assert "load_in_4bit mismatch" not in proc_case.stderr, f"{name}: {proc_case.stderr}"
+            assert "Loading frozen teacher" in proc_case.stdout, f"{name}: {proc_case.stdout} | {proc_case.stderr}"
+    # Without a legacy report, explicit NF4 caller flag is preserved rather than rejected
+    mod._validate_resume_state(
+        legacy_saved,
+        model_id="Qwen/Qwen3-14B",
+        seq_len=1024,
+        stage3_seq_len=4096,
+        niah_mix_prob=0.15,
+        kv_budget=0.15,
+        batch_size=1,
+        grad_accum=4,
+        load_in_4bit=True,
+        moe_int4=False,
+        legacy_report=None,
+    )
+
+    # R2-2: resume validation fails BEFORE loading tokenizer or teacher model
+    bad_resume_dir = tmp_path / "bad_resume"
+    bad_resume_dir.mkdir()
+    (bad_resume_dir / "train_state.json").write_text(json.dumps(saved))
+    proc_r2 = subprocess.run(
+        [
+            sys.executable,
+            str(repo / "scripts" / "distill_side_adapter.py"),
+            "--model",
+            "ornith-ai/Ornith-1.5-35B-A3B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--resume",
+            "--out-dir",
+            str(bad_resume_dir),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_r2.returncode != 0
+    assert "moe_int4 mismatch" in proc_r2.stderr
+    assert "Loading frozen teacher" not in proc_r2.stdout
+
+    proc = subprocess.run(
+        [sys.executable, str(repo / "scripts" / "eval_long_context.py"), "--help"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"direct eval_long_context.py --help failed: {proc.stderr}"
+    assert "--moe-int4" in proc.stdout and "gs=32" in proc.stdout

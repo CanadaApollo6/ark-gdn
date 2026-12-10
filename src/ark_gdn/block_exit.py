@@ -1150,16 +1150,11 @@ class BlockExitArkGDNLayer(nn.Module):
         if force_routing == "all_kv":
             if lc is not None:
                 assert lc.global_kv is not None
-                all_keep = torch.ones((B, T, H_kv), device=x.device, dtype=torch.bool)
-                packed = pack_retained_kv(k_exp, v, all_keep)
-                o_bh, _ = packed_causal_attention(
-                    q_bh, packed.k_pack, packed.v_pack, packed.frontier, scale=self.attn_scale
-                )
-                lc.global_kv.append_packed_prefill(packed.k_pack, packed.v_pack, packed.kv_lens)
-            else:
-                k_rep = k_bh.repeat_interleave(G, dim=1)
-                v_rep = v_bh.repeat_interleave(G, dim=1)
-                o_bh = F.scaled_dot_product_attention(q_bh, k_rep, v_rep, is_causal=True, scale=self.attn_scale)
+                kv_lens = torch.full((B, H_kv), T, device=x.device, dtype=torch.int32)
+                lc.global_kv.append_packed_prefill(k_bh.contiguous(), v_bh.contiguous(), kv_lens)
+            k_rep = k_bh.repeat_interleave(G, dim=1)
+            v_rep = v_bh.repeat_interleave(G, dim=1)
+            o_bh = F.scaled_dot_product_attention(q_bh, k_rep, v_rep, is_causal=True, scale=self.attn_scale)
             return self._finish_attn_out(o_bh, q_gate)
 
         # 1. O(T * (S + W)) Exact Base Softmax over Sinks U Local(W) + causal win_mid accumulation
