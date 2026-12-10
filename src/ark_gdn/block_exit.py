@@ -518,7 +518,7 @@ class BlockExitArkCache:
 class BlockExitArkGDNLayer(nn.Module):
     """Frozen pretrained RoPE attention backbone + lightweight Block-Exit Ark-GDN side-adapter."""
 
-    def __init__(self, config: BlockExitConfig, layer_idx: int) -> None:
+    def __init__(self, config: BlockExitConfig, layer_idx: int, *, defer_backbone: bool = False) -> None:
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
@@ -536,10 +536,16 @@ class BlockExitArkGDNLayer(nn.Module):
         self.is_sliding_only = self.sliding_window is not None
 
         # Frozen pretrained base attention projections (1:1 HF Llama / Qwen2 / Qwen3 / Gemma 3)
-        self.q_proj = nn.Linear(self.hidden_size, self.q_dim, bias=config.qkv_bias)
-        self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
-        self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
-        self.o_proj = nn.Linear(self.q_dim, self.hidden_size, bias=False)
+        if defer_backbone:
+            self.q_proj = None  # type: ignore[assignment]
+            self.k_proj = None  # type: ignore[assignment]
+            self.v_proj = None  # type: ignore[assignment]
+            self.o_proj = None  # type: ignore[assignment]
+        else:
+            self.q_proj = nn.Linear(self.hidden_size, self.q_dim, bias=config.qkv_bias)
+            self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
+            self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
+            self.o_proj = nn.Linear(self.q_dim, self.hidden_size, bias=False)
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
 
@@ -1154,15 +1160,19 @@ class BlockExitArkGDNLayer(nn.Module):
 
 
 class BlockExitArkGDNBlock(nn.Module):
-    def __init__(self, config: BlockExitConfig, layer_idx: int) -> None:
+    def __init__(self, config: BlockExitConfig, layer_idx: int, *, defer_backbone: bool = False) -> None:
         super().__init__()
         self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mixer = BlockExitArkGDNLayer(config, layer_idx)
+        self.mixer = BlockExitArkGDNLayer(config, layer_idx, defer_backbone=defer_backbone)
         self.post_attn_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if config.use_post_norms else None
         )
         self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mlp = SwiGLUMLP(config.hidden_size, config.intermediate_size, activation=config.mlp_activation)
+        self.mlp: nn.Module = (
+            nn.Identity()
+            if defer_backbone
+            else SwiGLUMLP(config.hidden_size, config.intermediate_size, activation=config.mlp_activation)
+        )
         self.post_mlp_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if config.use_post_norms else None
         )
@@ -1198,10 +1208,12 @@ class BlockExitArkGDNBlock(nn.Module):
 class BlockExitArkGDNForCausalLM(nn.Module):
     """Pretrained RoPE CausalLM equipped with a Frozen-Backbone Block-Exit Ark-GDN Side-Adapter."""
 
-    def __init__(self, config: BlockExitConfig) -> None:
+    def __init__(self, config: BlockExitConfig, *, defer_backbone: bool = False) -> None:
         super().__init__()
         self.config = config
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.embed_tokens: nn.Module = (
+            nn.Identity() if defer_backbone else nn.Embedding(config.vocab_size, config.hidden_size)
+        )
         self.rotary = RotaryEmbedding(
             config.head_dim,
             config.max_position_embeddings,
@@ -1213,10 +1225,14 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             if config.rope_local_theta is not None
             else None
         )
-        self.layers = nn.ModuleList([BlockExitArkGDNBlock(config, i) for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList(
+            [BlockExitArkGDNBlock(config, i, defer_backbone=defer_backbone) for i in range(config.num_hidden_layers)]
+        )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
-        if config.tie_word_embeddings:
+        self.lm_head: nn.Module = (
+            nn.Identity() if defer_backbone else nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        )
+        if not defer_backbone and config.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
         self.register_buffer("_embed_scale", torch.tensor(float(config.embed_scale), dtype=torch.float32), persistent=False)
         self.gradient_checkpointing: bool = False

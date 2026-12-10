@@ -671,3 +671,107 @@ def test_gemma3_conditional_generation_unwrap_and_softcap_guard() -> None:
     softcap_model = Gemma3ForCausalLM(softcap_cfg).to(DEVICE).eval()
     with pytest.raises(ValueError, match="softcapping"):
         convert_hf_to_block_exit_adapter(softcap_model)
+
+
+def test_mix_synthetic_retrieval_early_depth_and_multi_needle() -> None:
+    """Multi-needle retrieval mixing covers early depths (< 0.08*T) and never emits orphan recalls."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "distill_side_adapter", Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class ByteTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(text.encode("ascii"))
+
+        def decode(self, ids: list[int]) -> str:
+            return bytes(ids).decode("ascii", errors="ignore")
+
+    tok = ByteTok()
+    T = 4096
+    raw = [torch.full((1, T), ord("."), dtype=torch.long) for _ in range(30)]
+    mixed = list(mod.mix_synthetic_retrieval(iter(raw), tok, prob=1.0, min_distance=80, max_needles=3, seed=7))
+    saw_early = False
+    saw_multi = False
+    for batch in mixed:
+        txt = tok.decode(batch[0].tolist())
+        rec_positions = []
+        idx = 0
+        recs: dict[str, str] = {}
+        while True:
+            pos = txt.find("[RECORD] Entry ", idx)
+            if pos == -1:
+                break
+            rec_positions.append(pos)
+            key = txt[pos + 15 : pos + 19]
+            val = txt[pos + 28 : pos + 32]
+            recs[key] = val
+            idx = pos + 1
+        assert recs, "expected at least one [RECORD]"
+        if min(rec_positions) < int(0.08 * T):
+            saw_early = True
+        if len(recs) >= 2:
+            saw_multi = True
+        l_idx = 0
+        n_lookups = 0
+        while True:
+            pos = txt.find("[LOOKUP] Entry ", l_idx)
+            if pos == -1:
+                break
+            n_lookups += 1
+            key = txt[pos + 15 : pos + 19]
+            val = txt[pos + 28 : pos + 32]
+            assert recs.get(key) == val, f"orphan or mismatched lookup: {key}={val} vs {recs}"
+            l_idx = pos + 1
+        assert n_lookups >= 1
+    assert saw_early, "expected early-depth (< 0.08*T) needle placements"
+    assert saw_multi, "expected multi-needle placements with max_needles=3"
+
+
+def test_share_backbone_zero_copy_qwen3_and_gemma3() -> None:
+    """share_backbone=True reuses frozen projections in-place with zero double-scaling on Gemma 3."""
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig, Qwen3Config, Qwen3ForCausalLM
+
+    torch.manual_seed(11)
+    qcfg = Qwen3Config(
+        vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16, tie_word_embeddings=False,
+    )
+    qt = Qwen3ForCausalLM(qcfg).to(DEVICE).eval()
+    qs = convert_hf_to_block_exit_adapter(
+        qt, sink_tokens=4, local_window=24, block_span=8,
+        gdn_q_lora_rank=16, gdn_k_lora_rank=16, gdn_v_lora_rank=8, share_backbone=True,
+    ).eval()
+    assert qs.layers[0].mixer.q_proj is qt.model.layers[0].self_attn.q_proj
+    assert qs.layers[0].mlp is qt.model.layers[0].mlp
+    assert qs.embed_tokens.weight.data_ptr() == qt.model.embed_tokens.weight.data_ptr()
+    ids = torch.randint(0, 256, (1, 48), device=DEVICE)
+    with torch.no_grad():
+        assert (qt(ids).logits - qs(ids, force_routing="all_kv")).abs().max().item() < 1e-4
+
+    gcfg = Gemma3TextConfig(
+        vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32, sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10_000.0},
+            "full_attention": {"rope_type": "linear", "factor": 8.0, "rope_theta": 1_000_000.0},
+        },
+        hidden_activation="gelu_pytorch_tanh", tie_word_embeddings=True,
+    )
+    gt = Gemma3ForCausalLM(gcfg).to(DEVICE).eval()
+    gs = convert_hf_to_block_exit_adapter(
+        gt, sink_tokens=4, local_window=24, block_span=8,
+        gdn_q_lora_rank=16, gdn_k_lora_rank=16, gdn_v_lora_rank=8, share_backbone=True,
+    ).eval()
+    assert gs.embed_tokens.weight.data_ptr() == gt.model.embed_tokens.weight.data_ptr()
+    with torch.no_grad():
+        max_d = (gt(ids).logits - gs(ids, force_routing="all_kv")).abs().max().item()
+    assert max_d < 1e-4, f"Gemma 3 share_backbone step-0 mismatch (double embed scale?): {max_d:.2e}"
+
+

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import gc
 import glob
 import itertools
 import json
@@ -153,19 +154,22 @@ def mix_synthetic_retrieval(
     prob: float,
     *,
     min_distance: int = 80,
+    max_needles: int = 1,
     seed: int = 1234,
 ) -> Iterator[torch.Tensor]:
-    """With probability `prob`, inject a disjoint-template key-value binding + recall pair into each sequence.
+    """With probability `prob`, inject 1..`max_needles` disjoint-template key-value bindings + recall into each sequence.
 
     Uses a template and random alphanumeric codes completely disjoint from `eval_streaming_niah`
     so router supervision (Stage 1) and merge-gate KL recovery (Stage 3) see distant exact-binding
-    events strictly beyond `min_distance` (the local window) without leaking the evaluation format.
+    events (including early depths >= 0.03 * T) strictly beyond `min_distance` (the local window)
+    without leaking the evaluation format.
     """
     if prob <= 0.0:
         yield from batches
         return
     rng = random.Random(seed)
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    max_k = max(1, int(max_needles))
     for batch in batches:
         if rng.random() >= prob:
             yield batch
@@ -176,29 +180,63 @@ def mix_synthetic_retrieval(
             yield out
             continue
         for b in range(B):
-            key = "".join(rng.choices(alphabet, k=4))
-            val = f"{rng.randint(1000, 9999)}"
-            fact_ids = tokenizer.encode(
-                f"\n[RECORD] Entry {key} maps to {val}. Verify {key} = {val}.\n",
-                add_special_tokens=False,
-            )
-            recall_ids = tokenizer.encode(
-                f"\n[LOOKUP] Entry {key} maps to {val}.\n",
-                add_special_tokens=False,
-            )
-            if not fact_ids or not recall_ids or len(fact_ids) + len(recall_ids) + min_distance + 32 >= T:
+            n_needles = rng.randint(1, max_k) if T >= 1024 else 1
+            facts: list[tuple[str, str, list[int], list[int]]] = []
+            used_keys: set[str] = set()
+            for _ in range(n_needles):
+                key = "".join(rng.choices(alphabet, k=4))
+                while key in used_keys:
+                    key = "".join(rng.choices(alphabet, k=4))
+                used_keys.add(key)
+                val = f"{rng.randint(1000, 9999)}"
+                fact_ids = tokenizer.encode(
+                    f"\n[RECORD] Entry {key} maps to {val}. Verify {key} = {val}.\n",
+                    add_special_tokens=False,
+                )
+                recall_ids = tokenizer.encode(
+                    f"\n[LOOKUP] Entry {key} maps to {val}.\n",
+                    add_special_tokens=False,
+                )
+                if fact_ids and recall_ids:
+                    facts.append((key, val, fact_ids, recall_ids))
+            if not facts:
                 continue
-            lo = max(16, int(0.08 * T))
-            hi = min(int(0.72 * T), T - len(recall_ids) - len(fact_ids) - min_distance - 16)
-            if hi <= lo:
+
+            # Reserve tail budget for up to 2 recalls (when T >= 4096 and >= 2 facts)
+            max_recalls = min(len(facts), 2 if T >= 4096 and len(facts) >= 2 else 1)
+            max_recall_len = sum(len(f[3]) for f in facts[:max_recalls])
+            slack = min(16, max(0, T // 32))
+            q_pos = T - max_recall_len - (rng.randint(0, slack) if slack > 0 else 0)
+            # Spread facts into non-overlapping strata spanning [0.03*T .. q_pos - min_distance]
+            lo_all = max(16, int(0.03 * T))
+            hi_all = min(int(0.78 * T), q_pos - min_distance - 16)
+            if hi_all <= lo_all:
                 continue
-            ins = rng.randint(lo, hi)
-            slack = min(16, T - ins - len(fact_ids) - len(recall_ids) - min_distance)
-            q_pos = T - len(recall_ids) - (rng.randint(0, slack) if slack > 0 else 0)
-            if q_pos <= ins + len(fact_ids) + min_distance:
-                continue
-            out[b, ins : ins + len(fact_ids)] = torch.tensor(fact_ids, dtype=torch.long)
-            out[b, q_pos : q_pos + len(recall_ids)] = torch.tensor(recall_ids, dtype=torch.long)
+            span = hi_all - lo_all
+            placed_facts: list[tuple[str, str, list[int], list[int]]] = []
+            seg_len = max(1, span // len(facts))
+            prev_end = lo_all
+            for idx_f, item in enumerate(facts):
+                fact_ids = item[2]
+                seg_lo = max(prev_end + (8 if idx_f > 0 else 0), lo_all + idx_f * seg_len)
+                seg_hi = min(hi_all - len(fact_ids), lo_all + (idx_f + 1) * seg_len - len(fact_ids))
+                if seg_hi < seg_lo:
+                    continue
+                ins = rng.randint(seg_lo, seg_hi)
+                if ins + len(fact_ids) + min_distance >= q_pos:
+                    continue
+                out[b, ins : ins + len(fact_ids)] = torch.tensor(fact_ids, dtype=torch.long)
+                prev_end = ins + len(fact_ids)
+                placed_facts.append(item)
+            if placed_facts:
+                n_recalls = min(len(placed_facts), max_recalls)
+                queried = rng.sample(placed_facts, k=n_recalls)
+                recall_toks: list[int] = []
+                for _, _, _, r_ids in queried:
+                    recall_toks.extend(r_ids)
+                q_start = T - len(recall_toks) - (rng.randint(0, slack) if slack > 0 else 0)
+                if q_start >= prev_end + min_distance and q_start + len(recall_toks) <= T:
+                    out[b, q_start : q_start + len(recall_toks)] = torch.tensor(recall_toks, dtype=torch.long)
         yield out
 
 
@@ -212,6 +250,8 @@ def _validate_resume_state(
     kv_budget: float,
     batch_size: int,
     grad_accum: int,
+    stage1_niah_mix_prob: float | None = None,
+    niah_max_needles: int | None = None,
 ) -> None:
     checks = [
         ("teacher_model", model_id),
@@ -222,6 +262,10 @@ def _validate_resume_state(
         ("batch_size", batch_size),
         ("grad_accum", grad_accum),
     ]
+    if stage1_niah_mix_prob is not None:
+        checks.append(("stage1_niah_mix_prob", stage1_niah_mix_prob))
+    if niah_max_needles is not None:
+        checks.append(("niah_max_needles", niah_max_needles))
     for key, cur_val in checks:
         if key not in saved or saved[key] is None:
             continue
@@ -258,17 +302,28 @@ def eval_ppl(model, batches: list[torch.Tensor], device: torch.device, amp_dtype
     return math.exp(min(sum(losses) / max(len(losses), 1), 20.0))
 
 
-def _load_hf_teacher(model_id: str, dtype: torch.dtype):
+def _load_hf_teacher(model_id: str, dtype: torch.dtype, *, load_in_4bit: bool = False):
     from transformers import AutoModelForCausalLM
 
+    kw: dict = {"dtype": dtype}
+    if load_in_4bit:
+        from transformers import BitsAndBytesConfig
+
+        kw["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=dtype,
+        )
+        kw["device_map"] = {"": 0}
     try:
-        return AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype)
+        return AutoModelForCausalLM.from_pretrained(model_id, **kw)
     except ValueError as err:
         if "Unrecognized configuration class" not in str(err):
             raise
         from transformers import AutoModelForImageTextToText
 
-        return AutoModelForImageTextToText.from_pretrained(model_id, dtype=dtype)
+        return AutoModelForImageTextToText.from_pretrained(model_id, **kw)
 
 
 @torch.no_grad()
@@ -335,12 +390,15 @@ def main() -> None:
     p.add_argument("--niah-haystack-glob", nargs="+", default=None, help="Optional local glob for clean streaming NIAH eval")
     p.add_argument("--niah-lengths", nargs="+", type=int, default=[2000], help="Context lengths for streaming NIAH eval (e.g. 2000 4000 8000)")
     p.add_argument("--niah-mix-prob", type=float, default=0.0, help="Optional probability [0, 1] of injecting disjoint synthetic retrieval facts into train batches")
+    p.add_argument("--stage1-niah-mix-prob", type=float, default=None, help="Optional Stage 1 retrieval mix probability override (defaults to --niah-mix-prob)")
+    p.add_argument("--niah-max-needles", type=int, default=1, help="Max disjoint needles per retrieval-mixed sequence (default: 1; use 2-3 for multi-needle/long-context)")
     p.add_argument("--seq-len", type=int, default=1024, help="Stage 1 sequence length and in-distribution eval length")
     p.add_argument("--stage3-seq-len", type=int, default=None, help="Optional Stage 3 sequence length (defaults to --seq-len; e.g. 2048 or 4096 on Colab)")
     p.add_argument("--eval-ood-len", type=int, default=2048)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--grad-accum", type=int, default=4)
     p.add_argument("--grad-checkpointing", action="store_true", help="Enable activation checkpointing during Stage 3 to cut VRAM ~4x at 2K-4K")
+    p.add_argument("--load-in-4bit", action="store_true", help="Load frozen backbone in 4-bit NF4 (bitsandbytes) to distill 8B-14B+ models on a 24 GB GPU")
     p.add_argument("--sink-tokens", type=int, default=4)
     p.add_argument("--local-window", type=int, default=64)
     p.add_argument("--block-span", type=int, default=16)
@@ -362,6 +420,11 @@ def main() -> None:
 
     if not (0.0 <= args.niah_mix_prob <= 1.0):
         raise ValueError(f"--niah-mix-prob must be in [0, 1], got {args.niah_mix_prob}")
+    s1_niah_mix_prob = args.niah_mix_prob if args.stage1_niah_mix_prob is None else args.stage1_niah_mix_prob
+    if not (0.0 <= s1_niah_mix_prob <= 1.0):
+        raise ValueError(f"--stage1-niah-mix-prob must be in [0, 1], got {s1_niah_mix_prob}")
+    if args.niah_max_needles < 1:
+        raise ValueError(f"--niah-max-needles must be >= 1, got {args.niah_max_needles}")
     s3_seq_len = args.stage3_seq_len if args.stage3_seq_len is not None else args.seq_len
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -371,30 +434,19 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    if args.load_in_4bit and device.type != "cuda":
+        raise ValueError("--load-in-4bit requires CUDA")
 
-    print(f"Loading frozen teacher {args.model} ({dtype}, staged via CPU -> {device})...", flush=True)
-    tok = AutoTokenizer.from_pretrained(args.model)
-    teacher = _load_hf_teacher(args.model, dtype=dtype).eval()
-    for param in teacher.parameters():
-        param.requires_grad_(False)
-
-    student = convert_hf_to_block_exit_adapter(
-        teacher,
-        sink_tokens=args.sink_tokens,
-        local_window=args.local_window,
-        block_span=args.block_span,
-        target_global_kv_budget=args.kv_budget,
-    )
-    adapter_params = student.freeze_backbone()
-    student.to(device)
-    n_total = sum(p.numel() for p in student.parameters())
-    n_adapt = sum(p.numel() for p in adapter_params)
-    n_adapted_layers = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
     print(
-        f"Backbone 100% frozen ({n_total/1e6:.1f}M total, {n_adapted_layers}/{len(student.layers)} adapted layers) | "
-        f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({100*n_adapt/n_total:.2f}%, {2*n_adapt/1e6:.1f} MB BF16)",
+        f"Loading frozen teacher {args.model} ({'4-bit NF4 -> ' if args.load_in_4bit else ''}{dtype}, device={device})...",
         flush=True,
     )
+    tok = AutoTokenizer.from_pretrained(args.model)
+    teacher = _load_hf_teacher(args.model, dtype=dtype, load_in_4bit=args.load_in_4bit).eval()
+    for param in teacher.parameters():
+        param.requires_grad_(False)
+    if not args.load_in_4bit:
+        teacher.to(device)
 
     s1_start = 0
     s3_start = 0
@@ -409,14 +461,11 @@ def main() -> None:
             kv_budget=args.kv_budget,
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
+            stage1_niah_mix_prob=s1_niah_mix_prob,
+            niah_max_needles=args.niah_max_needles,
         )
-        load_side_adapter(student, out_dir)
         s1_start = min(int(saved.get("stage1_step", 0)), args.stage1_steps)
         s3_start = min(int(saved.get("stage3_step", 0)), args.stage3_steps)
-        print(
-            f"[Resume] Loaded {out_dir} (stage1_step={s1_start}/{args.stage1_steps}, stage3_step={s3_start}/{args.stage3_steps})",
-            flush=True,
-        )
 
     # Build train / eval / calibration streams
     hf_tok_iter: Iterator[int] | None = None
@@ -468,26 +517,77 @@ def main() -> None:
             hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3_skip_toks, bos_token_id=bos_id
         )
 
+    min_dist = args.local_window + 16
+    if s1_niah_mix_prob > 0.0:
+        stream_s1 = mix_synthetic_retrieval(
+            stream_s1, tok, s1_niah_mix_prob, min_distance=min_dist, max_needles=args.niah_max_needles, seed=101 + s1_start
+        )
     if args.niah_mix_prob > 0.0:
-        min_dist = args.local_window + 16
-        stream_s1 = mix_synthetic_retrieval(stream_s1, tok, args.niah_mix_prob, min_distance=min_dist, seed=101 + s1_start)
-        stream_s3 = mix_synthetic_retrieval(stream_s3, tok, args.niah_mix_prob, min_distance=min_dist, seed=202 + s3_start)
+        stream_s3 = mix_synthetic_retrieval(
+            stream_s3, tok, args.niah_mix_prob, min_distance=min_dist, max_needles=args.niah_max_needles, seed=202 + s3_start
+        )
 
-    # Step-0 exact all_kv verification (never hold teacher and student on GPU simultaneously)
+    filler_toks: list[int] | None = None
+    if args.niah_haystack_glob:
+        hay_paths = []
+        for pat in args.niah_haystack_glob:
+            hay_paths.extend(sorted(glob.glob(pat, recursive=True)))
+        hay_txt = "\n\n".join(Path(p).read_text(errors="ignore") for p in hay_paths if Path(p).is_file())
+        filler_toks = tok.encode(hay_txt, add_special_tokens=False)
+
+    # Evaluate frozen teacher ONCE on GPU (step-0 logits, held-out PPL, optional NIAH), then wrap
+    # its frozen projections in-place (`share_backbone=True`) and drop the outer HF shell so
+    # 8B-14B models never hold 2x weights in VRAM or host RAM.
+    teacher_niah: dict[str, str] = {}
     with torch.no_grad():
         sample = eval_1k[0][: min(2, eval_1k[0].size(0))].to(device)
         with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
-            s_logits = student(sample, force_routing="all_kv").float().cpu()
-        if device.type == "cuda":
-            student.cpu()
-            torch.cuda.empty_cache()
-        teacher.to(device).eval()
-        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
             t_logits = teacher(sample).logits.float().cpu()
-        teacher.cpu()
+        print("\n=== HELD-OUT EVALUATION (TEACHER) ===", flush=True)
+        p1_t = eval_ppl(teacher, eval_1k, device, dtype)
+        p2_t: float | None = None
+        p2_t_str = "   n/a"
+        if eval_2k:
+            p2_t = eval_ppl(teacher, eval_2k, device, dtype)
+            p2_t_str = f"{p2_t:6.3f}"
+        print(f"  {'teacher':18s}: PPL@{args.seq_len}={p1_t:6.3f} | PPL@{args.eval_ood_len}={p2_t_str}", flush=True)
+        if filler_toks is not None:
+            for ctx_len in args.niah_lengths:
+                h_t, n_t = eval_streaming_niah(teacher, tok, filler_toks, device, dtype, ctx_tokens=ctx_len, is_teacher=True)
+                teacher_niah[str(ctx_len)] = f"{h_t}/{n_t}"
+                print(f"  teacher NIAH@{ctx_len}: {h_t}/{n_t}", flush=True)
+
+        student = convert_hf_to_block_exit_adapter(
+            teacher,
+            sink_tokens=args.sink_tokens,
+            local_window=args.local_window,
+            block_span=args.block_span,
+            target_global_kv_budget=args.kv_budget,
+            share_backbone=True,
+        )
+        del teacher
+        gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-            student.to(device)
+
+        adapter_params = student.freeze_backbone()
+        n_total = sum(p.numel() for p in student.parameters())
+        n_adapt = sum(p.numel() for p in adapter_params)
+        n_adapted_layers = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
+        print(
+            f"Backbone 100% frozen ({n_total/1e6:.1f}M params stored, {n_adapted_layers}/{len(student.layers)} adapted layers) | "
+            f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({2*n_adapt/1e6:.1f} MB BF16)",
+            flush=True,
+        )
+        if args.resume and state_file.exists():
+            load_side_adapter(student, out_dir)
+            print(
+                f"[Resume] Loaded {out_dir} (stage1_step={s1_start}/{args.stage1_steps}, stage3_step={s3_start}/{args.stage3_steps})",
+                flush=True,
+            )
+
+        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+            s_logits = student(sample, force_routing="all_kv").float().cpu()
         diff = (t_logits - s_logits).abs()
         step0_max = float(diff.max().item())
         step0_mean = float(diff.mean().item())
@@ -519,6 +619,8 @@ def main() -> None:
                 "seq_len": args.seq_len,
                 "stage3_seq_len": s3_seq_len,
                 "niah_mix_prob": args.niah_mix_prob,
+                "stage1_niah_mix_prob": s1_niah_mix_prob,
+                "niah_max_needles": args.niah_max_needles,
                 "kv_budget": args.kv_budget,
                 "batch_size": args.batch_size,
                 "grad_accum": args.grad_accum,
@@ -594,6 +696,8 @@ def main() -> None:
             "seq_len": args.seq_len,
             "stage3_seq_len": s3_seq_len,
             "niah_mix_prob": args.niah_mix_prob,
+            "stage1_niah_mix_prob": s1_niah_mix_prob,
+            "niah_max_needles": args.niah_max_needles,
             "kv_budget": args.kv_budget,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
@@ -614,6 +718,9 @@ def main() -> None:
         "stage3_seq_len": s3_seq_len,
         "grad_checkpointing": args.grad_checkpointing,
         "niah_mix_prob": args.niah_mix_prob,
+        "stage1_niah_mix_prob": s1_niah_mix_prob,
+        "niah_max_needles": args.niah_max_needles,
+        "load_in_4bit": args.load_in_4bit,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,
@@ -662,14 +769,8 @@ def main() -> None:
     results["block_exit_cache_stats"] = mstats
     del cache
 
-    # Optional clean multi-length streaming NIAH evaluation (student first, then teacher alone on GPU)
-    filler_toks: list[int] | None = None
-    if args.niah_haystack_glob:
-        hay_paths = []
-        for pat in args.niah_haystack_glob:
-            hay_paths.extend(sorted(glob.glob(pat, recursive=True)))
-        hay_txt = "\n\n".join(Path(p).read_text(errors="ignore") for p in hay_paths if Path(p).is_file())
-        filler_toks = tok.encode(hay_txt, add_special_tokens=False)
+    # Optional clean multi-length streaming NIAH evaluation (student; teacher already evaluated above)
+    if filler_toks is not None:
         results["niah"] = {}
         elastic_niah: dict[str, str] = {}
         for ctx_len in args.niah_lengths:
@@ -695,30 +796,13 @@ def main() -> None:
             )
             elastic_niah[key] = f"{h15}/{n15}"
             print(f"  {'ark_gdn_elastic15':18s}: {h15}/{n15}", flush=True)
+            if key in teacher_niah:
+                results["niah"][key]["teacher"] = teacher_niah[key]
         results["elastic_15pct"]["niah"] = elastic_niah
 
-    # Swap student off GPU before loading HF teacher so 4B-8B models never hold two backbones in VRAM
-    if device.type == "cuda":
-        student.cpu()
-        torch.cuda.empty_cache()
-    teacher.to(device).eval()
-
-    print("\n=== HELD-OUT EVALUATION (TEACHER) ===", flush=True)
-    p1_t = eval_ppl(teacher, eval_1k, device, dtype)
     results["ppl_1k"]["teacher"] = round(p1_t, 3)
-    p2_t_str = "   n/a"
-    if eval_2k:
-        p2_t = eval_ppl(teacher, eval_2k, device, dtype)
+    if p2_t is not None:
         results["ppl_2k"]["teacher"] = round(p2_t, 3)
-        p2_t_str = f"{p2_t:6.3f}"
-    print(f"  {'teacher':18s}: PPL@{args.seq_len}={p1_t:6.3f} | PPL@{args.eval_ood_len}={p2_t_str}", flush=True)
-
-    if filler_toks is not None:
-        for ctx_len in args.niah_lengths:
-            key = str(ctx_len)
-            h, n = eval_streaming_niah(teacher, tok, filler_toks, device, dtype, ctx_tokens=ctx_len, is_teacher=True)
-            results["niah"][key]["teacher"] = f"{h}/{n}"
-            print(f"  teacher NIAH@{ctx_len}: {h}/{n}", flush=True)
 
     _atomic_write_json(out_path / "side_adapter_report.json", results)
     print(

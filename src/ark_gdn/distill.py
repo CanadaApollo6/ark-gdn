@@ -595,6 +595,7 @@ def convert_hf_to_block_exit_adapter(
     gdn_k_lora_rank: int = 64,
     gdn_v_lora_rank: int = 32,
     kv_block_size: int = 32,
+    share_backbone: bool = False,
 ) -> BlockExitArkGDNForCausalLM:
     """Wrap a pretrained HF Llama / Qwen2 / Qwen3 / Gemma 3 CausalLM with a frozen-backbone Block-Exit Ark-GDN side-adapter.
 
@@ -693,10 +694,13 @@ def convert_hf_to_block_exit_adapter(
         kv_block_size=kv_block_size,
     )
 
-    ref_param = next(inner.parameters())
+    ref_param = inner.embed_tokens.weight
     backbone_dtype = ref_param.dtype
     device = ref_param.device
-    student = BlockExitArkGDNForCausalLM(cfg).to(device=device, dtype=backbone_dtype)
+    is_quantized = hasattr(first_attn.q_proj.weight, "quant_state") or type(first_attn.q_proj).__name__ != "Linear"
+    reuse_backbone = bool(share_backbone or is_quantized)
+
+    student = BlockExitArkGDNForCausalLM(cfg, defer_backbone=reuse_backbone).to(device=device, dtype=backbone_dtype)
 
     # Promote ONLY the lightweight trainable side-adapter parameters to FP32 master weights!
     prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
@@ -711,10 +715,18 @@ def convert_hf_to_block_exit_adapter(
                 p.data = p.data.float()
 
     with torch.no_grad():
-        student.embed_tokens.weight.copy_(inner.embed_tokens.weight.to(dtype=backbone_dtype))
+        if reuse_backbone:
+            # Share embedding weight tensor via plain nn.Embedding so scaled HF embeddings
+            # (e.g. Gemma3ScaledWordEmbedding) are never double-scaled by `_embed`.
+            emb = nn.Embedding(cfg.vocab_size, cfg.hidden_size, device="meta")
+            emb.weight = inner.embed_tokens.weight
+            student.embed_tokens = emb
+            student.lm_head = hf_model.lm_head
+        else:
+            student.embed_tokens.weight.copy_(inner.embed_tokens.weight.to(dtype=backbone_dtype))
+            if not cfg.tie_word_embeddings:
+                student.lm_head.weight.copy_(hf_model.lm_head.weight.to(dtype=backbone_dtype))
         _copy_rmsnorm(student.norm, inner.norm)
-        if not cfg.tie_word_embeddings:
-            student.lm_head.weight.copy_(hf_model.lm_head.weight.to(dtype=backbone_dtype))
 
         for dst_block, src_layer in zip(student.layers, inner.layers):
             _copy_rmsnorm(dst_block.attn_norm, src_layer.input_layernorm)
@@ -725,16 +737,23 @@ def convert_hf_to_block_exit_adapter(
                 _copy_rmsnorm(dst_block.post_mlp_norm, src_layer.post_feedforward_layernorm)
             else:
                 _copy_rmsnorm(dst_block.mlp_norm, src_layer.post_attention_layernorm)
-            _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
-            _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
-            _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
 
             src_attn = src_layer.self_attn
             dst_mix = dst_block.mixer
-            _copy_linear(dst_mix.q_proj, src_attn.q_proj)
-            _copy_linear(dst_mix.k_proj, src_attn.k_proj)
-            _copy_linear(dst_mix.v_proj, src_attn.v_proj)
-            _copy_linear(dst_mix.o_proj, src_attn.o_proj)
+            if reuse_backbone:
+                dst_block.mlp = src_layer.mlp
+                dst_mix.q_proj = src_attn.q_proj
+                dst_mix.k_proj = src_attn.k_proj
+                dst_mix.v_proj = src_attn.v_proj
+                dst_mix.o_proj = src_attn.o_proj
+            else:
+                _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
+                _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
+                _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
+                _copy_linear(dst_mix.q_proj, src_attn.q_proj)
+                _copy_linear(dst_mix.k_proj, src_attn.k_proj)
+                _copy_linear(dst_mix.v_proj, src_attn.v_proj)
+                _copy_linear(dst_mix.o_proj, src_attn.o_proj)
 
             if has_qk_norm and dst_mix.q_norm is not None and dst_mix.k_norm is not None:
                 _copy_rmsnorm(dst_mix.q_norm, src_attn.q_norm)
