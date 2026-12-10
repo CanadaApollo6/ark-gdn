@@ -4,7 +4,7 @@
 Keeps 100% of pretrained backbone weights strictly frozen (BF16 on CUDA) and trains ONLY the
 lightweight (~1-2%) Block-Exit Ark-GDN side-adapter:
   - Contiguous block-exit causal router (S=4 sinks, W=64 local ring, span=16 blocks):
-    O(D) key novelty + local window reuse + value norm + bounded 0.4*tanh(router_proj)
+    O(D) key novelty + local window reuse + value norm + bounded router_sem_scale*tanh(router_proj)
   - Complementary W-delayed signed-V GDN (q/k/v LoRA + decay/write gates + per-channel scale)
   - Decayed effective count merge gate (lse_E - log1p(d_eff) - s_gdn)
 
@@ -148,6 +148,19 @@ def cycle_chunks(chunks: list[list[int]], batch_size: int, start_batch: int = 0)
         yield torch.tensor(batch, dtype=torch.long)
 
 
+_SINGLE_KV_STYLES = (
+    ("Parameter {k} holds value {v}.", "Recall parameter {k}: {v}."),
+    ("set {k} := {v};", "read {k} => {v};"),
+    ("[KV] {k} = {v}", "[GET] {k} is {v}"),
+)
+_CHAIN_STYLES = (
+    ("Define {a} as {val}.", "Alias {b} points to {a}.", "Evaluating {c} resolves to {val}."),
+    ("let {a} = {val};", "let {b} = {a};", "assert {c} == {val};"),
+    ("[DEF] {a} := {val}", "[LINK] {b} := {a}", "[EVAL] {c} == {val}"),
+)
+_CHAIN_PREFIXES = ("sym", "ref", "tag", "ptr", "cfg", "item", "tok", "val")
+
+
 def mix_synthetic_retrieval(
     batches: Iterator[torch.Tensor],
     tokenizer,
@@ -155,20 +168,22 @@ def mix_synthetic_retrieval(
     *,
     min_distance: int = 80,
     max_needles: int = 1,
+    chain_prob: float = 0.5,
     seed: int = 1234,
 ) -> Iterator[torch.Tensor]:
-    """With probability `prob`, inject 1..`max_needles` disjoint-template key-value bindings + recall into each sequence.
+    """With probability `prob`, inject disjoint distant-retrieval bindings or multi-hop alias chains.
 
-    Uses a template and random alphanumeric codes completely disjoint from `eval_streaming_niah`
-    so router supervision (Stage 1) and merge-gate KL recovery (Stage 3) see distant exact-binding
-    events (including early depths >= 0.03 * T) strictly beyond `min_distance` (the local window)
-    without leaking the evaluation format.
+    Uses templates and random identifiers completely disjoint from `eval_streaming_niah` and
+    `eval_long_context.py` so router supervision (Stage 1) and merge-gate KL recovery (Stage 3)
+    see both single-mention and repeated distant bindings plus 2-to-3 hop single-mention alias
+    chains strictly beyond `min_distance` (the local window) without leaking evaluation formats.
     """
     if prob <= 0.0:
         yield from batches
         return
     rng = random.Random(seed)
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    id_chars = "abcdefghjkmnpqrstuvwxyz23456789"
     max_k = max(1, int(max_needles))
     for batch in batches:
         if rng.random() >= prob:
@@ -180,7 +195,61 @@ def mix_synthetic_retrieval(
             yield out
             continue
         for b in range(B):
+            slack = min(16, max(0, T // 32))
+            lo_all = max(16, int(0.03 * T))
+
+            # Disjoint single-mention 2-to-3 hop alias chain (zero local repetition)
+            if chain_prob > 0.0 and T >= 512 and rng.random() < chain_prob:
+                def_tpl, link_tpl, eval_tpl = rng.choice(_CHAIN_STYLES)
+                n_hops = 3 if T >= 1024 else 2
+                pref = rng.choice(_CHAIN_PREFIXES)
+                names: list[str] = []
+                while len(names) < n_hops:
+                    cand = f"{pref}_{''.join(rng.choices(id_chars, k=3))}"
+                    if cand not in names:
+                        names.append(cand)
+                val = f"{rng.randint(1000, 99999)}"
+                hop_toks: list[list[int]] = [
+                    tokenizer.encode(f"\n{def_tpl.format(a=names[0], val=val)}\n", add_special_tokens=False)
+                ]
+                for hi in range(1, n_hops):
+                    hop_toks.append(
+                        tokenizer.encode(
+                            f"\n{link_tpl.format(b=names[hi], a=names[hi - 1])}\n",
+                            add_special_tokens=False,
+                        )
+                    )
+                recall_toks = tokenizer.encode(
+                    f"\n{eval_tpl.format(c=names[-1], val=val)}\n", add_special_tokens=False
+                )
+                if all(hop_toks) and recall_toks:
+                    q_start = T - len(recall_toks) - (rng.randint(0, slack) if slack > 0 else 0)
+                    hi_all = min(int(0.80 * T), q_start - min_distance - 8)
+                    if hi_all > lo_all:
+                        span = hi_all - lo_all
+                        seg_len = max(1, span // n_hops)
+                        placements: list[tuple[int, list[int]]] = []
+                        prev_end = lo_all
+                        hop_gap = min_distance if span >= n_hops * (min_distance + 32) else 16
+                        ok = True
+                        for hi, st_ids in enumerate(hop_toks):
+                            seg_lo = max(prev_end + (hop_gap if hi > 0 else 0), lo_all + hi * seg_len)
+                            seg_hi = min(hi_all - len(st_ids), lo_all + (hi + 1) * seg_len - len(st_ids))
+                            if seg_hi < seg_lo:
+                                ok = False
+                                break
+                            ins = rng.randint(seg_lo, seg_hi)
+                            placements.append((ins, st_ids))
+                            prev_end = ins + len(st_ids)
+                        if ok and placements and q_start >= prev_end + min_distance and q_start + len(recall_toks) <= T:
+                            for ins, st_ids in placements:
+                                out[b, ins : ins + len(st_ids)] = torch.tensor(st_ids, dtype=torch.long)
+                            out[b, q_start : q_start + len(recall_toks)] = torch.tensor(recall_toks, dtype=torch.long)
+                            continue
+
             n_needles = rng.randint(1, max_k) if T >= 1024 else 1
+            use_single = chain_prob > 0.0 and rng.random() < 0.5
+            kv_tpl = rng.choice(_SINGLE_KV_STYLES) if use_single else None
             facts: list[tuple[str, str, list[int], list[int]]] = []
             used_keys: set[str] = set()
             for _ in range(n_needles):
@@ -189,14 +258,18 @@ def mix_synthetic_retrieval(
                     key = "".join(rng.choices(alphabet, k=4))
                 used_keys.add(key)
                 val = f"{rng.randint(1000, 9999)}"
-                fact_ids = tokenizer.encode(
-                    f"\n[RECORD] Entry {key} maps to {val}. Verify {key} = {val}.\n",
-                    add_special_tokens=False,
-                )
-                recall_ids = tokenizer.encode(
-                    f"\n[LOOKUP] Entry {key} maps to {val}.\n",
-                    add_special_tokens=False,
-                )
+                if kv_tpl is not None:
+                    fact_ids = tokenizer.encode(f"\n{kv_tpl[0].format(k=key, v=val)}\n", add_special_tokens=False)
+                    recall_ids = tokenizer.encode(f"\n{kv_tpl[1].format(k=key, v=val)}\n", add_special_tokens=False)
+                else:
+                    fact_ids = tokenizer.encode(
+                        f"\n[RECORD] Entry {key} maps to {val}. Verify {key} = {val}.\n",
+                        add_special_tokens=False,
+                    )
+                    recall_ids = tokenizer.encode(
+                        f"\n[LOOKUP] Entry {key} maps to {val}.\n",
+                        add_special_tokens=False,
+                    )
                 if fact_ids and recall_ids:
                     facts.append((key, val, fact_ids, recall_ids))
             if not facts:
@@ -205,10 +278,8 @@ def mix_synthetic_retrieval(
             # Reserve tail budget for up to 2 recalls (when T >= 4096 and >= 2 facts)
             max_recalls = min(len(facts), 2 if T >= 4096 and len(facts) >= 2 else 1)
             max_recall_len = sum(len(f[3]) for f in facts[:max_recalls])
-            slack = min(16, max(0, T // 32))
             q_pos = T - max_recall_len - (rng.randint(0, slack) if slack > 0 else 0)
             # Spread facts into non-overlapping strata spanning [0.03*T .. q_pos - min_distance]
-            lo_all = max(16, int(0.03 * T))
             hi_all = min(int(0.78 * T), q_pos - min_distance - 16)
             if hi_all <= lo_all:
                 continue
@@ -231,12 +302,12 @@ def mix_synthetic_retrieval(
             if placed_facts:
                 n_recalls = min(len(placed_facts), max_recalls)
                 queried = rng.sample(placed_facts, k=n_recalls)
-                recall_toks: list[int] = []
+                recall_toks_kv: list[int] = []
                 for _, _, _, r_ids in queried:
-                    recall_toks.extend(r_ids)
-                q_start = T - len(recall_toks) - (rng.randint(0, slack) if slack > 0 else 0)
-                if q_start >= prev_end + min_distance and q_start + len(recall_toks) <= T:
-                    out[b, q_start : q_start + len(recall_toks)] = torch.tensor(recall_toks, dtype=torch.long)
+                    recall_toks_kv.extend(r_ids)
+                q_start = T - len(recall_toks_kv) - (rng.randint(0, slack) if slack > 0 else 0)
+                if q_start >= prev_end + min_distance and q_start + len(recall_toks_kv) <= T:
+                    out[b, q_start : q_start + len(recall_toks_kv)] = torch.tensor(recall_toks_kv, dtype=torch.long)
         yield out
 
 
@@ -252,6 +323,10 @@ def _validate_resume_state(
     grad_accum: int,
     stage1_niah_mix_prob: float | None = None,
     niah_max_needles: int | None = None,
+    niah_chain_prob: float | None = None,
+    router_sem_mode: str | None = None,
+    router_sem_scale: float | None = None,
+    router_hnov_scale: float | None = None,
 ) -> None:
     checks = [
         ("teacher_model", model_id),
@@ -266,6 +341,14 @@ def _validate_resume_state(
         checks.append(("stage1_niah_mix_prob", stage1_niah_mix_prob))
     if niah_max_needles is not None:
         checks.append(("niah_max_needles", niah_max_needles))
+    if niah_chain_prob is not None:
+        checks.append(("niah_chain_prob", niah_chain_prob))
+    if router_sem_mode is not None:
+        checks.append(("router_sem_mode", router_sem_mode))
+    if router_sem_scale is not None:
+        checks.append(("router_sem_scale", router_sem_scale))
+    if router_hnov_scale is not None:
+        checks.append(("router_hnov_scale", router_hnov_scale))
     for key, cur_val in checks:
         if key not in saved or saved[key] is None:
             continue
@@ -392,6 +475,15 @@ def main() -> None:
     p.add_argument("--niah-mix-prob", type=float, default=0.0, help="Optional probability [0, 1] of injecting disjoint synthetic retrieval facts into train batches")
     p.add_argument("--stage1-niah-mix-prob", type=float, default=None, help="Optional Stage 1 retrieval mix probability override (defaults to --niah-mix-prob)")
     p.add_argument("--niah-max-needles", type=int, default=1, help="Max disjoint needles per retrieval-mixed sequence (default: 1; use 2-3 for multi-needle/long-context)")
+    p.add_argument(
+        "--niah-chain-prob",
+        type=float,
+        default=0.5,
+        help="Fraction of retrieval-mixed sequences that inject disjoint single-mention 2-to-3 hop alias chains; > 0 also enables single-mention KV style (0.0 preserves legacy RNG stream)",
+    )
+    p.add_argument("--router-sem-mode", choices=["zscore", "tanh"], default="zscore", help="Normalization mode for router_proj(h): causal zscore (default) or legacy tanh")
+    p.add_argument("--router-sem-scale", type=float, default=None, help="Weight on router_proj(h) semantic score (defaults to 0.6 for zscore, 0.4 for legacy tanh)")
+    p.add_argument("--router-hnov-scale", type=float, default=None, help="Weight on layer-wise causal hidden-state novelty z-score (defaults to 0.5 for zscore, 0.0 for legacy tanh)")
     p.add_argument("--seq-len", type=int, default=1024, help="Stage 1 sequence length and in-distribution eval length")
     p.add_argument("--stage3-seq-len", type=int, default=None, help="Optional Stage 3 sequence length (defaults to --seq-len; e.g. 2048 or 4096 on Colab)")
     p.add_argument("--eval-ood-len", type=int, default=2048)
@@ -425,6 +517,22 @@ def main() -> None:
         raise ValueError(f"--stage1-niah-mix-prob must be in [0, 1], got {s1_niah_mix_prob}")
     if args.niah_max_needles < 1:
         raise ValueError(f"--niah-max-needles must be >= 1, got {args.niah_max_needles}")
+    if not (0.0 <= args.niah_chain_prob <= 1.0):
+        raise ValueError(f"--niah-chain-prob must be in [0, 1], got {args.niah_chain_prob}")
+    router_sem_scale = (
+        args.router_sem_scale
+        if args.router_sem_scale is not None
+        else (0.6 if args.router_sem_mode == "zscore" else 0.4)
+    )
+    router_hnov_scale = (
+        args.router_hnov_scale
+        if args.router_hnov_scale is not None
+        else (0.5 if args.router_sem_mode == "zscore" else 0.0)
+    )
+    if router_sem_scale <= 0.0:
+        raise ValueError(f"--router-sem-scale must be > 0, got {router_sem_scale}")
+    if router_hnov_scale < 0.0:
+        raise ValueError(f"--router-hnov-scale must be >= 0, got {router_hnov_scale}")
     s3_seq_len = args.stage3_seq_len if args.stage3_seq_len is not None else args.seq_len
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -463,6 +571,10 @@ def main() -> None:
             grad_accum=args.grad_accum,
             stage1_niah_mix_prob=s1_niah_mix_prob,
             niah_max_needles=args.niah_max_needles,
+            niah_chain_prob=args.niah_chain_prob,
+            router_sem_mode=args.router_sem_mode,
+            router_sem_scale=router_sem_scale,
+            router_hnov_scale=router_hnov_scale,
         )
         s1_start = min(int(saved.get("stage1_step", 0)), args.stage1_steps)
         s3_start = min(int(saved.get("stage3_step", 0)), args.stage3_steps)
@@ -520,11 +632,23 @@ def main() -> None:
     min_dist = args.local_window + 16
     if s1_niah_mix_prob > 0.0:
         stream_s1 = mix_synthetic_retrieval(
-            stream_s1, tok, s1_niah_mix_prob, min_distance=min_dist, max_needles=args.niah_max_needles, seed=101 + s1_start
+            stream_s1,
+            tok,
+            s1_niah_mix_prob,
+            min_distance=min_dist,
+            max_needles=args.niah_max_needles,
+            chain_prob=args.niah_chain_prob,
+            seed=101 + s1_start,
         )
     if args.niah_mix_prob > 0.0:
         stream_s3 = mix_synthetic_retrieval(
-            stream_s3, tok, args.niah_mix_prob, min_distance=min_dist, max_needles=args.niah_max_needles, seed=202 + s3_start
+            stream_s3,
+            tok,
+            args.niah_mix_prob,
+            min_distance=min_dist,
+            max_needles=args.niah_max_needles,
+            chain_prob=args.niah_chain_prob,
+            seed=202 + s3_start,
         )
 
     filler_toks: list[int] | None = None
@@ -563,6 +687,9 @@ def main() -> None:
             local_window=args.local_window,
             block_span=args.block_span,
             target_global_kv_budget=args.kv_budget,
+            router_sem_mode=args.router_sem_mode,
+            router_sem_scale=router_sem_scale,
+            router_hnov_scale=router_hnov_scale,
             share_backbone=True,
         )
         del teacher
@@ -621,6 +748,10 @@ def main() -> None:
                 "niah_mix_prob": args.niah_mix_prob,
                 "stage1_niah_mix_prob": s1_niah_mix_prob,
                 "niah_max_needles": args.niah_max_needles,
+                "niah_chain_prob": args.niah_chain_prob,
+                "router_sem_mode": student.config.router_sem_mode,
+                "router_sem_scale": student.config.router_sem_scale,
+                "router_hnov_scale": student.config.router_hnov_scale,
                 "kv_budget": args.kv_budget,
                 "batch_size": args.batch_size,
                 "grad_accum": args.grad_accum,
@@ -698,6 +829,10 @@ def main() -> None:
             "niah_mix_prob": args.niah_mix_prob,
             "stage1_niah_mix_prob": s1_niah_mix_prob,
             "niah_max_needles": args.niah_max_needles,
+            "niah_chain_prob": args.niah_chain_prob,
+            "router_sem_mode": student.config.router_sem_mode,
+            "router_sem_scale": student.config.router_sem_scale,
+            "router_hnov_scale": student.config.router_hnov_scale,
             "kv_budget": args.kv_budget,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
@@ -720,6 +855,10 @@ def main() -> None:
         "niah_mix_prob": args.niah_mix_prob,
         "stage1_niah_mix_prob": s1_niah_mix_prob,
         "niah_max_needles": args.niah_max_needles,
+        "niah_chain_prob": args.niah_chain_prob,
+        "router_sem_mode": student.config.router_sem_mode,
+        "router_sem_scale": student.config.router_sem_scale,
+        "router_hnov_scale": student.config.router_hnov_scale,
         "load_in_4bit": args.load_in_4bit,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,

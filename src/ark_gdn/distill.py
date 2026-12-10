@@ -591,6 +591,9 @@ def convert_hf_to_block_exit_adapter(
     local_window: int = 64,
     block_span: int = 16,
     target_global_kv_budget: float = 0.10,
+    router_sem_mode: str = "zscore",
+    router_sem_scale: float = 0.6,
+    router_hnov_scale: float = 0.5,
     gdn_q_lora_rank: int = 64,
     gdn_k_lora_rank: int = 64,
     gdn_v_lora_rank: int = 32,
@@ -688,6 +691,9 @@ def convert_hf_to_block_exit_adapter(
         local_window=local_window,
         block_span=block_span,
         target_global_kv_budget=target_global_kv_budget,
+        router_sem_mode=router_sem_mode,
+        router_sem_scale=router_sem_scale,
+        router_hnov_scale=router_hnov_scale,
         gdn_q_lora_rank=gdn_q_lora_rank,
         gdn_k_lora_rank=gdn_k_lora_rank,
         gdn_v_lora_rank=gdn_v_lora_rank,
@@ -840,6 +846,8 @@ def stage1_block_exit_transfer(
         k_blks = max(1, int(round(cfg.target_global_kv_budget * n_decided_blocks)))
         k_blks = min(k_blks, n_decided_blocks)
         pos_w = torch.tensor(max((1.0 - cfg.target_global_kv_budget) / max(cfg.target_global_kv_budget, 1e-3), 1.0), device=device)
+        tau_arg = max(min(1.0 - 2.0 * cfg.target_global_kv_budget, 0.999), -0.999)
+        tau_0 = float(math.sqrt(2.0) * torch.erfinv(torch.tensor(tau_arg)).item())
 
         step_loss = 0.0
         for blk, h in zip(student.layers, h_ins):
@@ -893,17 +901,43 @@ def stage1_block_exit_transfer(
                     z_knov, _, _, _ = _running_zscore_causal(knov)
                     z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
                     z_wmid, _, _, _ = _running_zscore_causal(torch.log(win_mid[:, :, S:decided_end] + 1e-4))
+                    if cfg.router_hnov_scale > 0.0:
+                        hn = F.normalize(h[:, S:decided_end].float(), dim=-1)
+                        hc = hn.cumsum(dim=1)
+                        hp = torch.zeros_like(hn)
+                        if decided_end - S > 1:
+                            hp[:, 1:] = F.normalize(hc[:, :-1], dim=-1)
+                        hnov = (1.0 - (hn * hp).sum(dim=-1)).clamp_min(1e-4)
+                        hnov[:, 0] = 1e-4
+                        z_hnov, _, _, _ = _running_zscore_causal(hnov.unsqueeze(1))
+                        r_hnov: torch.Tensor | float = cfg.router_hnov_scale * z_hnov
+                    else:
+                        r_hnov = 0.0
 
                 ws = m.router_stat_weights.float()
-                r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:decided_end].detach()).transpose(1, 2).float())
+                raw_rp = _safe_linear(m.router_proj, h[:, S:decided_end].detach()).transpose(1, 2).float()
+                if cfg.router_sem_mode == "zscore":
+                    z_rp, _, _, _ = _running_zscore_causal(raw_rp)
+                    r_sem = cfg.router_sem_scale * z_rp
+                else:
+                    r_sem = cfg.router_sem_scale * torch.tanh(raw_rp)
                 r_tok = (
                     r_sem
                     + ws[:, 0].view(1, H_kv, 1) * z_knov[:, :, : decided_end - S]
                     + ws[:, 1].view(1, H_kv, 1) * z_wmid
                     + ws[:, 2].view(1, H_kv, 1) * z_vnorm[:, :, : decided_end - S]
+                    + r_hnov
                 )
                 r_blk = r_tok.view(B, H_kv, n_decided_blocks, B_span).topk(min(2, B_span), dim=-1).values.mean(dim=-1)
-                loss_r = F.binary_cross_entropy_with_logits(r_blk, oracle_blks.float(), pos_weight=pos_w)
+                # Shift- and scale-invariant centered BCE matching streaming z_blk ranking without
+                # raw imp_max quasi-sink bias or negative tanh saturation.
+                r_mean = r_blk.mean(dim=-1, keepdim=True)
+                r_std = r_blk.std(dim=-1, keepdim=True, unbiased=False).clamp_min(1e-3)
+                z_r = (r_blk - r_mean) / r_std
+                loss_r = (
+                    F.binary_cross_entropy_with_logits(2.0 * (z_r - tau_0), oracle_blks.float(), pos_weight=pos_w)
+                    + 1e-3 * raw_rp.pow(2).mean()
+                )
 
                 with torch.no_grad():
                     keep_blks = torch.zeros((B, H_kv, n_decided_blocks), device=device, dtype=torch.bool)
@@ -970,14 +1004,15 @@ def stage1_block_exit_transfer(
 
         torch.nn.utils.clip_grad_norm_(train_params, 1.0)
         opt.step()
-        # Keep key-novelty prior anchored so OOD needle retention stays strong!
+        # Keep router stat weights bounded on O(1) scale with a gentle key-novelty floor (0.3) so
+        # inverted heads can rely on semantic/hidden novelty while OOD passkey heads stay anchored.
         with torch.no_grad():
             for blk in student.layers:
                 if blk.mixer.is_sliding_only:
                     continue
-                blk.mixer.router_stat_weights[:, 0].clamp_(min=1.0)
-                blk.mixer.router_stat_weights[:, 1].clamp_(0.1, 0.8)
-                blk.mixer.router_stat_weights[:, 2].clamp_(0.0, 0.6)
+                blk.mixer.router_stat_weights[:, 0].clamp_(0.3, 2.0)
+                blk.mixer.router_stat_weights[:, 1].clamp_(0.0, 1.5)
+                blk.mixer.router_stat_weights[:, 2].clamp_(0.0, 1.5)
 
         del h_ins
         if steps == 0:
@@ -1182,9 +1217,25 @@ def calibrate_block_exit_thresholds(
                     z_knov, _, _, _ = _running_zscore_causal(knov)
                     z_vnorm, _, _, _ = _running_zscore_causal(torch.log(v_bh[:, :, S:].float().norm(dim=-1) + 1e-4))
                     ws = m.router_stat_weights.float()
-                    r_sem = 0.4 * torch.tanh(_safe_linear(m.router_proj, h[:, S:]).transpose(1, 2).float())
+                    raw_rp = _safe_linear(m.router_proj, h[:, S:]).transpose(1, 2).float()
+                    if cfg.router_sem_mode == "zscore":
+                        z_rp, _, _, _ = _running_zscore_causal(raw_rp)
+                        r_sem = cfg.router_sem_scale * z_rp
+                    else:
+                        r_sem = cfg.router_sem_scale * torch.tanh(raw_rp)
+                    r_hnov_cal: torch.Tensor | float = 0.0
+                    if cfg.router_hnov_scale > 0.0:
+                        hn = F.normalize(h[:, S:].float(), dim=-1)
+                        hc = hn.cumsum(dim=1)
+                        hp = torch.zeros_like(hn)
+                        if T - S > 1:
+                            hp[:, 1:] = F.normalize(hc[:, :-1], dim=-1)
+                        hnov = (1.0 - (hn * hp).sum(dim=-1)).clamp_min(1e-4)
+                        hnov[:, 0] = 1e-4
+                        z_hnov, _, _, _ = _running_zscore_causal(hnov.unsqueeze(1))
+                        r_hnov_cal = cfg.router_hnov_scale * z_hnov
                     partial = torch.zeros((B, H_kv, T), device=device, dtype=torch.float32)
-                    partial[:, :, S:] = r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm
+                    partial[:, :, S:] = r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm + r_hnov_cal
                     _, z_blk, _, _, _, _, _, _, _ = m._score_and_mask_blocks(
                         partial, win_mid, routing_policy="threshold", global_kv_budget=budget
                     )
@@ -1221,7 +1272,12 @@ def export_side_adapter(
 
     meta = model.config.to_dict()
     meta["adapter_type"] = "block_exit_ark_gdn"
-    meta["m3tis_adapter_version"] = 1
+    is_v3_router = (
+        model.config.router_sem_mode != "tanh"
+        or model.config.router_hnov_scale > 0.0
+        or abs(model.config.router_sem_scale - 0.4) > 1e-6
+    )
+    meta["m3tis_adapter_version"] = 2 if is_v3_router else 1
     if base_model_id is not None:
         meta["base_model_id"] = base_model_id
     cfg_tmp = out_path / "adapter_config.json.tmp"
@@ -1267,6 +1323,15 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
                 raise ValueError(
                     f"Side-adapter {key}={meta[key]} does not match model.config.{key}={getattr(model.config, key)}"
                 )
+        # Preserve exact backward compatibility with legacy v1 exports that omitted V3 router fields.
+        if "router_sem_mode" in meta:
+            model.config.router_sem_mode = str(meta["router_sem_mode"])
+            model.config.router_sem_scale = float(meta.get("router_sem_scale", 0.6))
+            model.config.router_hnov_scale = float(meta.get("router_hnov_scale", 0.0))
+        else:
+            model.config.router_sem_mode = "tanh"
+            model.config.router_sem_scale = float(meta.get("router_sem_scale", 0.4))
+            model.config.router_hnov_scale = 0.0
     st_file = ad_path / "ark_gdn_adapter.safetensors"
     pt_file = ad_path / "ark_gdn_adapter.pt"
     device = next(model.parameters()).device

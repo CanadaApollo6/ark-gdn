@@ -12,7 +12,8 @@ near-threshold blocks under BF16 rounding):
          * key novelty:       1 - cos(k_j, running_mean(k_{<j}))   [O(D) state]
          * local window reuse: realized attention received from queries in [j+4, j+W_obs)
          * value norm:        log(||v_j||_2)
-         * bounded residual:  0.4 * tanh(router_proj(x_j))
+         * semantic residual: router_sem_scale * zscore(router_proj(x_j)) [or tanh for legacy v1]
+         * hidden novelty:    router_hnov_scale * zscore(1 - cos(x_j, running_mean(x_{<j})))
        with W_obs = W - B_span so every token in block b completes its observation window
        strictly BEFORE the first token of block b exits the W-token local ring.
      - Promoted blocks enter PagedLayerKV and are read by Triton packed/paged kernels.
@@ -319,6 +320,9 @@ class BlockExitConfig:
     block_span: int = 16
     target_global_kv_budget: float = 0.10
     default_router_threshold: float = 1.25  # z-score threshold for ~10% streaming retention
+    router_sem_mode: str = "zscore"  # "zscore" (domain-invariant causal z-score) or "tanh" (legacy v1)
+    router_sem_scale: float = 0.6  # weight of semantic router_proj(x) feature
+    router_hnov_scale: float = 0.5  # weight of layer-wise causal hidden-state novelty z-score (0.0 disables)
     gdn_q_lora_rank: int = 64
     gdn_k_lora_rank: int = 64
     gdn_v_lora_rank: int = 32
@@ -338,6 +342,12 @@ class BlockExitConfig:
             raise ValueError(
                 f"layer_sliding_windows length ({len(self.layer_sliding_windows)}) must match num_hidden_layers ({self.num_hidden_layers})"
             )
+        if self.router_sem_mode not in ("zscore", "tanh"):
+            raise ValueError(f"router_sem_mode must be 'zscore' or 'tanh', got {self.router_sem_mode!r}")
+        if self.router_sem_scale <= 0.0:
+            raise ValueError(f"router_sem_scale must be > 0, got {self.router_sem_scale}")
+        if self.router_hnov_scale < 0.0:
+            raise ValueError(f"router_hnov_scale must be >= 0, got {self.router_hnov_scale}")
 
     @property
     def num_kv_groups(self) -> int:
@@ -403,7 +413,7 @@ class BlockExitLayerCache:
         self.ring_beta = torch.zeros((B, H_kv, W), device=device, dtype=dtype)
         self.ring_pos = torch.full((W,), -1, device=device, dtype=torch.int64)
         self.ring_win_mid = torch.zeros((B, H_kv, W), device=device, dtype=torch.float32)
-        # Pre-eviction partial token score: 0.4*tanh(router_proj(h)) + w0*z(k_nov) + w2*z(v_norm)
+        # Pre-eviction partial token score: router_sem_scale*tanh(router_proj(h)) + w0*z(k_nov) + w2*z(v_norm)
         self.ring_partial_score = torch.zeros((B, H_kv, W), device=device, dtype=torch.float32)
         self.ring_count = 0  # number of active entries in ring (<= W)
 
@@ -422,6 +432,15 @@ class BlockExitLayerCache:
         self.knov_sq = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
         self.vnorm_sum = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
         self.vnorm_sq = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
+        self.rp_sum = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
+        self.rp_sq = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
+        self.h_sum = (
+            torch.zeros((B, config.hidden_size), device=device, dtype=torch.float32)
+            if config.router_hnov_scale > 0.0
+            else None
+        )
+        self.hnov_sum = torch.zeros((B, 1), device=device, dtype=torch.float32) if config.router_hnov_scale > 0.0 else None
+        self.hnov_sq = torch.zeros((B, 1), device=device, dtype=torch.float32) if config.router_hnov_scale > 0.0 else None
         self.write_non_sink_cnt = 0
 
         self.wmid_sum = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
@@ -446,7 +465,9 @@ class BlockExitLayerCache:
         ring_bytes = (4 * B * H_kv * W * D * elem) + (B * H_kv * W * (4 + elem + 4 + 4))
         assert self.gdn_state is not None and self.global_kv is not None
         gdn_bytes = self.gdn_state.numel() * self.gdn_state.element_size()
-        stats_bytes = self.k_sum.numel() * 4 + 9 * B * H_kv * 4
+        stats_bytes = self.k_sum.numel() * 4 + 11 * B * H_kv * 4
+        if self.h_sum is not None:
+            stats_bytes += self.h_sum.numel() * 4 + 2 * B * 4
         return sink_bytes + ring_bytes + self.global_kv.allocated_bytes() + gdn_bytes + stats_bytes
 
 
@@ -581,12 +602,12 @@ class BlockExitArkGDNLayer(nn.Module):
         self.b_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=True)
         self.gdn_scale = nn.Parameter(torch.full((1, self.num_heads, 1, self.head_dim), math.sqrt(self.head_dim)))
 
-        # 3. Causal Block-Exit Router: bounded 0.4*tanh(router_proj(h)) + weights on [k_nov_z, win_mid_z, v_norm_z]
+        # 3. Causal Block-Exit Router: bounded router_sem_scale*tanh(router_proj(h)) + weights on [k_nov_z, win_mid_z, v_norm_z]
         self.router_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=True)
         nn.init.zeros_(self.router_proj.weight)
         nn.init.zeros_(self.router_proj.bias)
         self.router_stat_weights = nn.Parameter(
-            torch.tensor([[1.2, 0.5, 0.3]] * self.num_kv_heads, dtype=torch.float32)
+            torch.tensor([[1.0, 0.5, 0.3]] * self.num_kv_heads, dtype=torch.float32)
         )
         self.router_threshold = nn.Parameter(
             torch.full((self.num_kv_heads,), config.default_router_threshold, dtype=torch.float32)
@@ -658,7 +679,7 @@ class BlockExitArkGDNLayer(nn.Module):
         """Score every block that has started exiting (`j_0 + W <= T`) using strictly causal features.
 
         Args:
-            partial_scores: [B, H_kv, T] float32 (already contains 0.4*tanh(router_proj) + w0*z(k_nov) + w2*z(v_norm))
+            partial_scores: [B, H_kv, T] float32 (already contains router_sem_scale*tanh(router_proj) + w0*z(k_nov) + w2*z(v_norm))
             win_mid:        [B, H_kv, T] float32 realized attention mass received from [j+win_min_d, j+win_obs_w)
 
         Returns:
@@ -851,16 +872,40 @@ class BlockExitArkGDNLayer(nn.Module):
         else:
             knov_cur = torch.full((B, H_kv), 1e-4, device=x.device, dtype=torch.float32)
         lc.k_sum = lc.k_sum + k_hat
-        z_knov, lc.knov_sum, lc.knov_sq, _ = _step_running_zscore(
+        z_knov, lc.knov_sum, lc.knov_sq, new_wcnt = _step_running_zscore(
             knov_cur, lc.knov_sum, lc.knov_sq, lc.write_non_sink_cnt
         )
         vnorm_log = torch.log(v[:, 0].float().norm(dim=-1) + 1e-4)
-        z_vnorm, lc.vnorm_sum, lc.vnorm_sq, lc.write_non_sink_cnt = _step_running_zscore(
+        z_vnorm, lc.vnorm_sum, lc.vnorm_sq, _ = _step_running_zscore(
             vnorm_log, lc.vnorm_sum, lc.vnorm_sq, lc.write_non_sink_cnt
         )
+        raw_rp = _safe_linear(self.router_proj, x.detach())[:, 0].float()
+        if self.config.router_sem_mode == "zscore":
+            z_rp, lc.rp_sum, lc.rp_sq, _ = _step_running_zscore(
+                raw_rp, lc.rp_sum, lc.rp_sq, lc.write_non_sink_cnt
+            )
+            r_sem = self.config.router_sem_scale * z_rp
+        else:
+            r_sem = self.config.router_sem_scale * torch.tanh(raw_rp)
+
+        r_hnov: torch.Tensor | float = 0.0
+        if self.config.router_hnov_scale > 0.0:
+            assert lc.h_sum is not None and lc.hnov_sum is not None and lc.hnov_sq is not None
+            h_hat = F.normalize(x[:, 0].float(), dim=-1)  # [B, H]
+            if lc.write_non_sink_cnt > 0:
+                h_prev = F.normalize(lc.h_sum, dim=-1)
+                hnov_cur = (1.0 - (h_hat * h_prev).sum(dim=-1, keepdim=True)).clamp_min(1e-4)
+            else:
+                hnov_cur = torch.full((B, 1), 1e-4, device=x.device, dtype=torch.float32)
+            lc.h_sum = lc.h_sum + h_hat
+            z_hnov, lc.hnov_sum, lc.hnov_sq, _ = _step_running_zscore(
+                hnov_cur, lc.hnov_sum, lc.hnov_sq, lc.write_non_sink_cnt
+            )
+            r_hnov = self.config.router_hnov_scale * z_hnov
+
+        lc.write_non_sink_cnt = new_wcnt
         ws = self.router_stat_weights.float()
-        r_sem = 0.4 * torch.tanh(_safe_linear(self.router_proj, x.detach())[:, 0].float())
-        partial_cur = r_sem + ws[:, 0].view(1, H_kv) * z_knov + ws[:, 2].view(1, H_kv) * z_vnorm
+        partial_cur = r_sem + ws[:, 0].view(1, H_kv) * z_knov + ws[:, 2].view(1, H_kv) * z_vnorm + r_hnov
 
         # Write token `offset` into local ring buffer
         cur_slot = (offset - S) % W
@@ -1007,7 +1052,7 @@ class BlockExitArkGDNLayer(nn.Module):
             scale=self.attn_scale,
         )
 
-        # 2. Causal write-time router features (k_nov, v_norm, bounded router_proj) over non-sink tokens [S..T)
+        # 2. Causal write-time router features (k_nov, v_norm, router_proj, optional h_nov) over non-sink tokens [S..T)
         S_eff = min(S, T)
         partial_scores = torch.zeros((B, H_kv, T), device=x.device, dtype=torch.float32)
         k_sum_end = torch.zeros((B, H_kv, D), device=x.device, dtype=torch.float32)
@@ -1015,6 +1060,11 @@ class BlockExitArkGDNLayer(nn.Module):
         knov_sq_end = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
         vnorm_sum_end = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
         vnorm_sq_end = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
+        rp_sum_end = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
+        rp_sq_end = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
+        h_sum_end = torch.zeros((B, self.hidden_size), device=x.device, dtype=torch.float32) if self.config.router_hnov_scale > 0.0 else None
+        hnov_sum_end = torch.zeros((B, 1), device=x.device, dtype=torch.float32) if self.config.router_hnov_scale > 0.0 else None
+        hnov_sq_end = torch.zeros((B, 1), device=x.device, dtype=torch.float32) if self.config.router_hnov_scale > 0.0 else None
         non_sink_n = T - S_eff
 
         if non_sink_n > 0:
@@ -1032,9 +1082,38 @@ class BlockExitArkGDNLayer(nn.Module):
             z_vnorm, vnorm_sum_end, vnorm_sq_end, _ = _running_zscore_causal(vnorm_log)
 
             ws = self.router_stat_weights.float()
-            r_sem = 0.4 * torch.tanh(_safe_linear(self.router_proj, x[:, S_eff:].detach()).transpose(1, 2).float())
+            raw_rp = _safe_linear(self.router_proj, x[:, S_eff:].detach()).transpose(1, 2).float()
+            if self.config.router_sem_mode == "zscore":
+                z_rp, rp_sum_end, rp_sq_end, _ = _running_zscore_causal(raw_rp)
+                r_sem = self.config.router_sem_scale * z_rp
+            else:
+                r_sem = self.config.router_sem_scale * torch.tanh(raw_rp)
+
+            r_hnov_pre: torch.Tensor | float = 0.0
+            if self.config.router_hnov_scale > 0.0:
+                h_sum = torch.zeros((B, self.hidden_size), device=x.device, dtype=torch.float32)
+                hnov = torch.empty((B, non_sink_n), device=x.device, dtype=torch.float32)
+                h_chunk = 1024
+                for c0 in range(0, non_sink_n, h_chunk):
+                    c1 = min(c0 + h_chunk, non_sink_n)
+                    hn = F.normalize(x[:, S_eff + c0 : S_eff + c1].float(), dim=-1)
+                    hc = hn.cumsum(dim=1) + h_sum.unsqueeze(1)
+                    hp = torch.empty_like(hn)
+                    if c0 == 0:
+                        hp[:, 0].zero_()
+                    else:
+                        hp[:, 0] = F.normalize(h_sum, dim=-1)
+                    if c1 - c0 > 1:
+                        hp[:, 1:] = F.normalize(hc[:, :-1], dim=-1)
+                    hnov[:, c0:c1] = (1.0 - (hn * hp).sum(dim=-1)).clamp_min(1e-4)
+                    h_sum = hc[:, -1, :].contiguous()
+                hnov[:, 0] = 1e-4
+                h_sum_end = h_sum
+                z_hnov, hnov_sum_end, hnov_sq_end, _ = _running_zscore_causal(hnov.unsqueeze(1))
+                r_hnov_pre = self.config.router_hnov_scale * z_hnov
+
             partial_scores[:, :, S_eff:] = (
-                r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm
+                r_sem + ws[:, 0].view(1, H_kv, 1) * z_knov + ws[:, 2].view(1, H_kv, 1) * z_vnorm + r_hnov_pre
             )
 
         # 3. Score exited contiguous B_span blocks
@@ -1131,6 +1210,12 @@ class BlockExitArkGDNLayer(nn.Module):
             lc.knov_sq.copy_(knov_sq_end)
             lc.vnorm_sum.copy_(vnorm_sum_end)
             lc.vnorm_sq.copy_(vnorm_sq_end)
+            lc.rp_sum.copy_(rp_sum_end)
+            lc.rp_sq.copy_(rp_sq_end)
+            if lc.h_sum is not None and h_sum_end is not None and lc.hnov_sum is not None and hnov_sum_end is not None and lc.hnov_sq is not None and hnov_sq_end is not None:
+                lc.h_sum.copy_(h_sum_end)
+                lc.hnov_sum.copy_(hnov_sum_end)
+                lc.hnov_sq.copy_(hnov_sq_end)
             lc.write_non_sink_cnt = non_sink_n
             lc.wmid_sum.copy_(wmid_sum)
             lc.wmid_sq.copy_(wmid_sq)

@@ -245,7 +245,7 @@ def test_block_exit_side_adapter_hf_frozen_backbone_distill_and_export(tmp_path)
     ad_dir = export_side_adapter(student, tmp_path / "side_adapter", weight_dtype=torch.float32, base_model_id="tiny-qwen3")
     meta = json.loads((ad_dir / "adapter_config.json").read_text())
     assert meta["adapter_type"] == "block_exit_ark_gdn"
-    assert meta["m3tis_adapter_version"] == 1
+    assert meta["m3tis_adapter_version"] == 2
     assert meta["base_model_id"] == "tiny-qwen3"
 
     fresh = convert_hf_to_block_exit_adapter(
@@ -695,7 +695,7 @@ def test_mix_synthetic_retrieval_early_depth_and_multi_needle() -> None:
     tok = ByteTok()
     T = 4096
     raw = [torch.full((1, T), ord("."), dtype=torch.long) for _ in range(30)]
-    mixed = list(mod.mix_synthetic_retrieval(iter(raw), tok, prob=1.0, min_distance=80, max_needles=3, seed=7))
+    mixed = list(mod.mix_synthetic_retrieval(iter(raw), tok, prob=1.0, min_distance=80, max_needles=3, chain_prob=0.0, seed=7))
     saw_early = False
     saw_multi = False
     for batch in mixed:
@@ -773,5 +773,114 @@ def test_share_backbone_zero_copy_qwen3_and_gemma3() -> None:
     with torch.no_grad():
         max_d = (gt(ids).logits - gs(ids, force_routing="all_kv")).abs().max().item()
     assert max_d < 1e-4, f"Gemma 3 share_backbone step-0 mismatch (double embed scale?): {max_d:.2e}"
+
+
+def test_mix_synthetic_retrieval_single_mention_chains_and_no_leakage() -> None:
+    """chain_prob=1.0 injects spaced 3-hop single-mention alias chains with zero eval-template leakage."""
+    import importlib.util
+    import re
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location(
+        "distill_side_adapter", Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class ByteTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return list(text.encode("ascii"))
+
+        def decode(self, ids: list[int]) -> str:
+            return bytes(ids).decode("ascii", errors="ignore")
+
+    tok = ByteTok()
+    T = 1024
+    raw = [torch.full((1, T), ord("."), dtype=torch.long) for _ in range(24)]
+    mixed = list(mod.mix_synthetic_retrieval(iter(raw), tok, prob=1.0, min_distance=80, max_needles=3, chain_prob=1.0, seed=19))
+    forbidden = ("TRACE", "REGISTRY", "passkey", "VAR_", "NODE_", "REG_", "SLOT_")
+    chains_checked = 0
+    for batch in mixed:
+        txt = tok.decode(batch[0].tolist())
+        for bad in forbidden:
+            assert bad not in txt, f"Eval template leaked into synthetic train batch: {bad!r}"
+        # Find the 4 injected lines (3 hops + 1 tail eval)
+        lines = [(m.start(), m.group(1)) for m in re.finditer(r"\n([^\n]+)\n", txt)]
+        assert len(lines) == 4, f"Expected 3 hops + 1 recall, got {lines}"
+        positions = [p for p, _ in lines]
+        for p0, p1 in zip(positions, positions[1:]):
+            assert p1 - p0 >= 80, f"Hop spacing {p1 - p0} < min_distance=80 in {lines}"
+        chains_checked += 1
+    assert chains_checked == 24
+
+
+def test_router_sem_scale_roundtrip_and_legacy_compat(tmp_path) -> None:
+    """export_side_adapter persists V3 router fields; legacy v1 configs restore tanh / 0.4 / hnov=0."""
+    m = _tiny_block_exit_model(seed=13)
+    assert m.config.router_sem_mode == "zscore"
+    assert m.config.router_sem_scale == 0.6
+    assert m.config.router_hnov_scale == 0.5
+    out_dir = export_side_adapter(m, tmp_path / "new_v1", weight_dtype=torch.float32)
+    meta = json.loads((out_dir / "adapter_config.json").read_text())
+    assert meta["router_sem_mode"] == "zscore"
+    assert meta["router_sem_scale"] == 0.6
+    assert meta["router_hnov_scale"] == 0.5
+
+    # Loading into a model with different initial router fields restores the exported values
+    m2 = _tiny_block_exit_model(seed=14)
+    m2.config.router_sem_mode = "tanh"
+    m2.config.router_sem_scale = 0.9
+    m2.config.router_hnov_scale = 0.0
+    load_side_adapter(m2, out_dir)
+    assert m2.config.router_sem_mode == "zscore"
+    assert m2.config.router_sem_scale == 0.6
+    assert m2.config.router_hnov_scale == 0.5
+    assert m2.layers[0].mixer.config.router_hnov_scale == 0.5
+
+    # Removing V3 fields simulates legacy v1 exports -> restores tanh / 0.4 / hnov=0.0 cleanly
+    for k in ("router_sem_mode", "router_sem_scale", "router_hnov_scale"):
+        meta.pop(k, None)
+    (out_dir / "adapter_config.json").write_text(json.dumps(meta))
+    m3 = _tiny_block_exit_model(seed=15)
+    load_side_adapter(m3, out_dir)
+    assert m3.config.router_sem_mode == "tanh"
+    assert m3.config.router_sem_scale == 0.4
+    assert m3.config.router_hnov_scale == 0.0
+    assert m3.layers[0].mixer.config.router_sem_mode == "tanh"
+    # Re-exporting a legacy tanh/0.4/0.0 adapter writes m3tis_adapter_version == 1
+    leg_dir = export_side_adapter(m3, tmp_path / "leg_v1", weight_dtype=torch.float32)
+    assert json.loads((leg_dir / "adapter_config.json").read_text())["m3tis_adapter_version"] == 1
+
+
+def test_stage1_router_zscore_centered_bce_converges() -> None:
+    """Shift-invariant centered BCE + causal z_rp trains router_proj cleanly with bounded stat weights."""
+    m = _tiny_block_exit_model(seed=21, dtype=torch.float32)
+    with torch.no_grad():
+        for blk in m.layers:
+            blk.mixer.router_proj.weight.zero_()
+            blk.mixer.router_proj.bias.zero_()
+    torch.manual_seed(22)
+    b0 = torch.randint(0, m.config.vocab_size, (1, 128), device=DEVICE)
+    batches = [b0] * 12
+    metrics = stage1_block_exit_transfer(m, batches, lr=4e-3, max_steps=12)
+    assert math.isfinite(metrics.end_loss)
+    assert metrics.end_loss < metrics.start_loss
+
+    m.eval()
+    with torch.no_grad():
+        x = m._embed(b0)
+        for blk in m.layers:
+            assert float(blk.mixer.router_proj.weight.norm().item()) > 0.0
+            ws = blk.mixer.router_stat_weights
+            assert float(ws[:, 0].min().item()) >= 0.3 - 1e-6 and float(ws[:, 0].max().item()) <= 2.0 + 1e-6
+            assert float(ws[:, 1:].min().item()) >= 0.0 and float(ws[:, 1:].max().item()) <= 1.5 + 1e-6
+            h = blk.attn_norm(x)
+            raw_rp = blk.mixer.router_proj(h).float()
+            assert torch.isfinite(raw_rp).all()
+            assert float(raw_rp.std().item()) > 1e-4
+            x = blk(x, rotary=m.rotary, force_routing="all_kv")
+
+
 
 

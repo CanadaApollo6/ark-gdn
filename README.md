@@ -13,10 +13,10 @@ Gated DeltaNet uses a signed Householder overwrite step `S_t = exp(g_t) S_{t-1} 
 `src/ark_gdn/block_exit.py` converts pretrained RoPE Transformers (Llama, Qwen2, Qwen3, and Gemma 3 text or multimodal backbones) while keeping 100% of base weights (`embed_tokens`, norms, `Q/K/V/O`, MLPs, and `lm_head`) frozen in BF16 or 4-bit NF4 (`--load-in-4bit` with zero-copy backbone sharing). Only a small side-adapter (`23.48 MiB` / `2.01%` on `Qwen/Qwen3-0.6B`, `34.42 MiB` / `1.03%` on `Qwen/Qwen3-1.7B`, `63.40 MiB` / `0.81%` on `Qwen/Qwen3-4B`, `120.92 MiB` / `0.43%` on `Qwen/Qwen3-14B`, `2.19 MiB` / `0.11%` on `unsloth/gemma-3-1b-pt`, and `6.64 MiB` / `0.09%` on `unsloth/gemma-3-4b-pt`) is trained and exported:
 
 1. **Exact disjoint causal partition with FP32 prefill-to-decode parity.** At every position `t`, the exact RoPE softmax set `E(t)` is the union of `S = 4` sink tokens, a `W = 64` local sliding ring (computed in `O(T * (S + W))` memory with zero `O(T^2)` allocation), and promoted global blocks `{j <= t - W : keep[block(j)]}` stored in `PagedLayerKV`. Prefill-to-decode parity is exact in FP32 (`~1e-6` max error; tested to `< 1e-4`) and approximate in BF16 because hard-threshold block decisions can flip on near-threshold blocks under BF16 rounding. For hybrid sliding/global backbones such as Gemma 3, native sliding layers stay frozen in `O(1)` sliding-window ring buffers with zero adapter parameters, and side-adapters attach only to global full-attention layers.
-2. **Causal block-exit router (`block_span = 16`, `W_obs = W - block_span = 48`).** Because `W_obs = W - block_span`, every token in a 16-token block completes its local observation window `[j + 4, j + W_obs)` strictly before the block's first token exits the `W`-token local ring. Each block is scored causally from `O(D)` non-RoPE key novelty `1 - cos(k_j, running_mean(k_{<j}))`, realized local window reuse `win_mid`, `log(||v_j||_2)`, and a bounded `0.4 * tanh(router_proj(x_j))` residual, pooled by top-2 mean and causally running-z-scored (`z_blk`) so streaming thresholds hold steady across domains and context lengths.
+2. **Causal V3 block-exit router (`block_span = 16`, `W_obs = W - block_span = 48`).** Because `W_obs = W - block_span`, every token in a 16-token block completes its local observation window `[j + 4, j + W_obs)` strictly before the block's first token exits the `W`-token local ring. Each block is scored causally from `O(D)` non-RoPE key novelty `1 - cos(k_j, running_mean(k_{<j}))`, realized local window reuse `win_mid`, `log(||v_j||_2)`, layer-wise hidden-state novelty `z_hnov` (`0.5` weight, `O(H)` state per layer), and a causally z-scored `0.6 * z_rp` projection (`router_proj(x_j)`, replacing saturated `0.4 * tanh` from v1). Block scores pool the top-2 tokens per span and pass through a causal running z-score (`z_blk`) so streaming thresholds hold steady across domains and context lengths. Legacy v1 `tanh` adapters remain selectable and backward-compatible on reload.
 3. **Complementary `W`-delayed signed-V GDN.** Evicted tokens `D(t) = {S <= j <= t - W : ~keep[block(j)]}` enter a `W`-delayed shared-state GDN (`H_kv` states) with signed values (no `SiLU`), zero-initialized low-rank `q/k/v` adapters (`64/64/32`), and learnable per-channel output scale initialized to `sqrt(head_dim)`.
 4. **Decayed effective count merge gate.** Exact attention `(O_E, log Z_E)` and GDN output `O_gdn` merge via `w_E(t) = sigmoid(ms * (log Z_E(t) - log1p(d_eff(t)) - s_gdn(x_t)))` when `d_eff(t) > 1e-6`, else `1.0`, where `d_eff(t) = exp(g_{t-W}) * d_eff(t - 1) + 1[t - W in D]` tracks the effective decayed token count alive inside the GDN state so the gate does not drift with unbounded sequence length.
-5. **Two-stage frozen-backbone distillation and tiny sidecar export.** Stage 1 trains the router against oracle peak attention (`max_t P(t, j)`) and fits the complementary GDN to exact evicted attention `O_D` in `O(1)`-layer VRAM. Stage 3 runs pure teacher-KL recovery (`labels=None`) over only the GDN and merge-gate parameters while staging only one backbone on GPU at a time (`student(..., force_routing="all_kv")` reproduces the teacher on the frozen backbone). `BlockExitArkGDNForCausalLM.generate()` projects `lm_head` only on the last prompt token (`last_only=True`) to avoid allocating `[B, T, V]` prompt logits during long-context generation. For BOS-pretrained tokenizers (such as Gemma 3), `scripts/distill_side_adapter.py` prepends `bos_token_id` consistently across training, calibration, perplexity, and streaming NIAH sequences. `export_side_adapter` writes `ark_gdn_adapter.safetensors` and `adapter_config.json` (`m3tis_adapter_version: 1`), and the same file runs elastically at 10% or 15% global KV without retraining.
+5. **Two-stage frozen-backbone distillation and tiny sidecar export.** Stage 1 trains the router against oracle peak attention (`max_t P(t, j)`) with shift- and scale-invariant centered BCE (avoiding `router_proj` saturation and letting `w0_knov` adapt in `[0.3, 2.0]`) and fits the complementary GDN to exact evicted attention `O_D` in `O(1)`-layer VRAM. Stage 3 runs pure teacher-KL recovery (`labels=None`) over only the GDN and merge-gate parameters while staging only one backbone on GPU at a time (`student(..., force_routing="all_kv")` reproduces the teacher on the frozen backbone). `BlockExitArkGDNForCausalLM.generate()` projects `lm_head` only on the last prompt token (`last_only=True`) to avoid allocating `[B, T, V]` prompt logits during long-context generation. For BOS-pretrained tokenizers (such as Gemma 3), `scripts/distill_side_adapter.py` prepends `bos_token_id` consistently across training, calibration, perplexity, and streaming NIAH sequences. `export_side_adapter` writes `ark_gdn_adapter.safetensors` and `adapter_config.json` (`m3tis_adapter_version: 2` for V3 z-score/h_nov adapters, `1` for legacy `tanh` exports), and the same file runs elastically at 10% or 15% global KV without retraining.
 
 ### 2. From-scratch and full-model Ark-GDN (Path A and Path B v1)
 
@@ -60,9 +60,63 @@ pip install -e ".[dev]"
 pytest -v
 ```
 
-The 47-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, zero-copy `share_backbone=True` conversion on Qwen3 and Gemma 3 (including `Gemma3ScaledWordEmbedding` scaling guard), early-depth multi-needle synthetic retrieval mixing, gradient checkpointing exact gradient parity, training callbacks and atomic checkpoint resume (including BOS-prefixed stream skipping), API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config and key validation, softcapping rejection), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `Gemma3ForCausalLM`, and `Gemma3ForConditionalGeneration` (5:1 sliding/global hybrid, `+1` RMSNorm, `sqrt(H)` embedding scaling, four layer norms, GeGLU, split local/global linear RoPE, and `last_only=True` prefill logits), `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
+The 50-test suite verifies Triton packed causal attention forward and backward parity (including `dLSE`, FoX decay, and multi-K-tile interior fast paths with over 600 retained keys), `BlockExitArkGDN` chunked `O(T * (S + W))` base attention, exact FP32 prefill-to-decode parity (`~1e-6`, asserted `< 1e-4`) across sink, ring, mid-block, and multi-block splits plus BF16 CUDA parity across all routing modes, V3 causal `z_rp` and chunked `z_hnov` prefill-to-decode parity, centered Stage 1 router BCE convergence, legacy v1 and v2 side-adapter config roundtrip, `_decayed_evicted_count` forward and backward finiteness, mixed BF16-backbone / FP32-adapter inference without autocast, zero-copy `share_backbone=True` conversion on Qwen3 and Gemma 3 (including `Gemma3ScaledWordEmbedding` scaling guard), early-depth multi-needle and disjoint single-mention alias-chain synthetic retrieval mixing (with zero eval-template leakage), gradient checkpointing exact gradient parity, training callbacks and atomic checkpoint resume (including BOS-prefixed stream skipping), API guards (cached `topk` rejection, Stage 1 zero-drop safety, side-adapter config and key validation, softcapping rejection), frozen-backbone bit-identity and side-adapter export/reload parity on HF `Qwen3ForCausalLM`, `Gemma3ForCausalLM`, and `Gemma3ForConditionalGeneration` (5:1 sliding/global hybrid, `+1` RMSNorm, `sqrt(H)` embedding scaling, four layer norms, GeGLU, split local/global linear RoPE, and `last_only=True` prefill logits), `BlockExitArkCache` and `PagedArkCache` VRAM compression, `RotaryEmbedding` device-migration cache sizing, `beta = 0` GDN decay exactness, `chunked_logit_kl` parity, and Path B v1 3-stage distillation.
 
 ## Measured results
+
+### V3 router upgrade on `Qwen/Qwen3-4B` (`z_rp + z_hnov`, centered Stage 1 BCE, and M3TiS Q4 speed)
+
+Diagnosing the v1 router on `Qwen/Qwen3-4B` exposed two bottlenecks. First, uncentered Stage 1 BCE fought the positive mean of `topk(2)` block scores and pushed `router_proj(x)` into the flat tail of `tanh` (`92.4%` of tokens had `|raw_rp| > 2.5` on FineWeb-Edu). Second, forcing `w0_knov >= 1.0` hurt the `21.5%` of KV heads where key novelty negatively correlates with oracle attention.
+
+The V3 router replaces `0.4 * tanh(router_proj(x))` with causally z-scored `0.6 * z_rp`, adds layer-wise causal hidden-state novelty `0.5 * z_hnov` (`10 KiB` of FP32 state per layer on 4B), trains Stage 1 with shift- and scale-invariant centered BCE with `w0_knov in [0.3, 2.0]`, and pairs this with disjoint single-mention and 2-to-3-hop alias-chain retrieval mixing (`--niah-chain-prob 0.5`). No extra GDN state or adapter tensors are added (`63.40 MiB` sidecar, `13.16 GiB` peak training VRAM on one RTX 3090).
+
+Reproducible on one 24 GB GPU:
+
+```bash
+python scripts/distill_side_adapter.py --model Qwen/Qwen3-4B \
+	--seq-len 1024 --stage3-seq-len 4096 --grad-checkpointing \
+	--stage1-steps 400 --stage3-steps 180 --grad-accum 4 \
+	--stage1-niah-mix-prob 0.25 --niah-mix-prob 0.15 --niah-max-needles 3 --niah-chain-prob 0.5 \
+	--router-sem-mode zscore --router-sem-scale 0.6 --router-hnov-scale 0.5 \
+	--niah-haystack-glob 'src/ark_gdn/*.py' --niah-lengths 2000 4000 8000 16000 \
+	--out-dir runs/qwen3_4b_v3_zrp_hnov_s3_4096
+
+python scripts/eval_long_context.py --adapter-dir runs/qwen3_4b_v3_zrp_hnov_s3_4096 \
+	--fineweb-haystack --include-teacher --niah-lengths 4000 8000 16000 \
+	--ruler-lengths 4000 8000 16000 --threshold-scales 1.0 0.85
+```
+
+#### `Qwen/Qwen3-4B` V1 vs V3 router quality (`63.40 MiB` / `0.81%`, streaming `8.3%` to `11.5%` global KV)
+
+| Metric (`Qwen/Qwen3-4B`, BF16) | V1 router (`mix10`, `tanh 0.4`) | V3 router (`z_rp + z_hnov`) | Dense teacher (`100%` KV) |
+| --- | ---: | ---: | ---: |
+| FineWeb-1K oracle top-10% block recall | `24.2%` | `39.9%` | `100.0%` |
+| FineWeb-1K oracle attention mass captured | `51.3%` | `68.5%` | `100.0%` |
+| `router_proj` tail saturation (`|raw_rp| > 2.5`) | `92.4%` | `26.3%` | n/a |
+| Held-out FineWeb `no_gdn_topk` PPL@2048 (`10%` KV) | `16.052` | `15.464` | `14.170` |
+| Held-out FineWeb `ark_gdn_stream` PPL@2048 (`~9%` to `10%` KV) | `14.343` | `14.411` | `14.170` |
+| Held-out FineWeb `ark_gdn_elastic15` PPL@2048 (`15%` KV) | `14.230` | `14.181` (`1.0008x`) | `14.170` |
+| Prose RULER S-NIAH at 4K / 8K / 16K | n/a | `7/8, 8/8, 8/8` (`23/24`) | `8/8, 8/8, 8/8` (`24/24`) |
+| Prose RULER MK-NIAH (4 keys) at 4K / 8K / 16K | `8/8, 8/8`, n/a | `8/8, 8/8, 8/8` (`24/24`) | `8/8, 8/8, 8/8` (`24/24`) |
+| Prose RULER 2-hop VT at 4K / 8K | `0/4, 1/4` | `4/4, 4/4` (`8/8`) | `4/4, 4/4` (`8/8`) |
+| Prose RULER 3-hop VT at 4K / 8K / 16K | `2/4, 0/4`, n/a | `3/4, 3/4, 1/4` (`7/12`) | `3/4, 4/4, 1/4` (`8/12`) |
+| Code haystack MK-NIAH (4 keys) at 4K / 8K | `2/8, 2/8` (`4/16`) | `5/8, 5/8` (`10/16`) | `8/8, 8/8` (`16/16`) |
+
+Notes on the V3 router evaluation:
+
+- **Scope of the Variable Tracking gains.** The 2-hop and 3-hop Variable Tracking gains combine the V3 router architecture (which raises FineWeb oracle top-10% recall by `+15.7 pp` and cuts router-only `no_gdn_topk` PPL by `-0.588` on prose with zero VT prompts) and training on disjoint single-mention alias chains (`--niah-chain-prob 0.5`). Those training chains share no literal text with `eval_variable_tracking`, but they share the same define-copy-query task structure, so the VT scores reflect an in-distribution task shape rather than zero-shot OOD transfer.
+- **Haystack separation on code vs prose.** On Python source haystacks (`src/ark_gdn/*.py`), `# TRACE: Copy VAR_B = VAR_A.` competes with roughly 200 real Python assignments, lowering even the `100%`-KV teacher to `2/4` at 4K and `1/4` at 8K (`0/4` for V3). On FineWeb-Edu prose (`--fineweb-haystack`), V3 matches the teacher on 2-hop VT (`4/4` at 4K and 8K), matches the teacher on 3-hop VT at 4K (`3/4`) and 16K (`1/4`), and scores `24/24` on MK-NIAH across 4K to 16K.
+
+#### End-to-end M3TiS RTX 3090 benchmark on `Qwen/Qwen3-4B` Q4 with V3 router (`8K` to `128K`)
+
+Measured end-to-end in M3TiS `DenseRopeEngine` on one NVIDIA RTX 3090 (`sm_86`, `18.28/23.56 GiB` free VRAM at start, Q4 weights `2,158 MiB` dense vs `2,221 MiB` with the `63.3 MiB` V3 side-adapter, interleaved `5 x 128` decode windows, `thr_scale = 1.00`):
+
+| Context | Dense decode (tok/s) | V3 Ark-GDN decode (tok/s) | Decode gain | Prefill gain (Dense vs Ark tok/s) | Dense KV (MiB) | V3 state (MiB) | State gain (Retained) | Passkey NIAH |
+| ---: | ---: | ---: | ---: | --- | ---: | ---: | --- | --- |
+| 8,192 | `112.6` | `111.9` | `0.99x` | `1.61x` (`703.4` vs `1,133.0`) | `1,179.0` | `201.9` | `5.84x` (`7.7%`) | Pass (`847291`) |
+| 32,768 | `69.5` | `126.0` | `1.81x` | `4.09x` (`267.1` vs `1,092.1`) | `4,710.4` | `785.5` | `6.00x` (`10.4%`) | Pass (`847291`) |
+| 65,536 | `40.4` | `102.9` | `2.55x` | `5.55x` (`136.6` vs `758.1`) | `9,318.4` | `1,461.6` | `6.38x` (`10.0%`) | Pass (`847291`) |
+| 131,072 | OOM | `63.8` | n/a | `443.1` tok/s | `18,524.8` eq | `3,965.8` | `4.67x` (`14.1%`) | Fail (past 40K RoPE) |
 
 ### Path B v2 scaling to `Qwen/Qwen3-14B` (single 24 GB GPU NF4 training, 32K RULER eval, and 256K M3TiS RTX 3090 benchmark)
 
@@ -261,7 +315,7 @@ Measured observations and limits of this 3.1M smoke run:
 
 ## Colab workflow (Path A and Path B v2)
 
-1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-4B`, `Qwen/Qwen3-14B` (with `--load-in-4bit`), `unsloth/gemma-3-1b-pt`, or `unsloth/gemma-3-4b-pt` over streaming `HuggingFaceFW/fineweb-edu` with decoupled `--stage3-seq-len 4096`, `--grad-checkpointing`, atomic Drive checkpointing (`--save-every`, `--resume`), optional disjoint synthetic retrieval mixing (`--stage1-niah-mix-prob`, `--niah-mix-prob`, `--niah-max-needles`), and multi-length streaming NIAH (`--niah-lengths 2000 4000 8000 16000`), exporting `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 1`) for M3TiS. Run `scripts/eval_long_context.py` afterward for 32K single-needle NIAH and RULER MK-NIAH / VT scoring.
+1. Open `notebooks/02_path_b_distill_qwen_colab.ipynb` on a Colab L4, A100, or H100 runtime to run `scripts/distill_side_adapter.py` on `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B`, `Qwen/Qwen3-4B`, `Qwen/Qwen3-14B` (with `--load-in-4bit`), `unsloth/gemma-3-1b-pt`, or `unsloth/gemma-3-4b-pt` over streaming `HuggingFaceFW/fineweb-edu` with decoupled `--stage3-seq-len 4096`, `--grad-checkpointing`, atomic Drive checkpointing (`--save-every`, `--resume`), V3 router controls (`--router-sem-mode`, `--router-sem-scale`, `--router-hnov-scale`), optional disjoint synthetic retrieval and alias-chain mixing (`--stage1-niah-mix-prob`, `--niah-mix-prob`, `--niah-max-needles`, `--niah-chain-prob`), and multi-length streaming NIAH (`--niah-lengths 2000 4000 8000 16000`), exporting `ark_gdn_adapter.safetensors` + `adapter_config.json` (`m3tis_adapter_version: 2` for V3, `1` for legacy `tanh`) for M3TiS. Run `scripts/eval_long_context.py` afterward for 32K single-needle NIAH and RULER MK-NIAH / VT scoring (with `--fineweb-haystack` for prose RULER).
 2. Open `notebooks/01_path_a_ark_gdn_colab.ipynb` on a Colab A100/H100 runtime to run the 3-seed multi-key bakeoff, VRAM benchmark, and 150M/400M FineWeb-Edu training (`B = 4 x grad-accum = 16` uses `~28 GiB` allocated / `~33 GiB` reserved with Qwen's 151K vocab, fitting a 40 GB A100).
 
 ## License
