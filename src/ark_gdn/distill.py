@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import math
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -725,8 +727,12 @@ def convert_hf_to_block_exit_adapter(
     else:
         raise ValueError(f"Unsupported HF MLP activation: {raw_act!r}")
 
-    tie_word_embeddings = bool(
+    cfg_tie = bool(
         getattr(hc, "tie_word_embeddings", getattr(hf_model.config, "tie_word_embeddings", False))
+    )
+    tie_word_embeddings = cfg_tie and (
+        hf_model.lm_head.weight.untyped_storage().data_ptr()
+        == inner.embed_tokens.weight.untyped_storage().data_ptr()
     )
     intermediate_size = int(
         getattr(hc, "intermediate_size", None) or getattr(hc, "moe_intermediate_size", 0)
@@ -1349,6 +1355,9 @@ def export_side_adapter(
     *,
     weight_dtype: torch.dtype = torch.bfloat16,
     base_model_id: str | None = None,
+    peft_lora: str | None = None,
+    peft_lora_sha256: str | None = None,
+    peft_lora_revision: str | None = None,
 ) -> Path:
     """Export ONLY the lightweight (~2%) Block-Exit Ark-GDN side-adapter weights for M3TiS / HF reuse."""
     out_path = Path(out_dir)
@@ -1367,6 +1376,12 @@ def export_side_adapter(
     meta["m3tis_adapter_version"] = 2 if is_v3_or_extended else 1
     if base_model_id is not None:
         meta["base_model_id"] = base_model_id
+    if peft_lora is not None:
+        meta["peft_lora"] = peft_lora
+    if peft_lora_sha256 is not None:
+        meta["peft_lora_sha256"] = peft_lora_sha256
+    if peft_lora_revision is not None:
+        meta["peft_lora_revision"] = peft_lora_revision
     cfg_tmp = out_path / "adapter_config.json.tmp"
     cfg_tmp.write_text(json.dumps(meta, indent=2) + "\n")
     os.replace(cfg_tmp, out_path / "adapter_config.json")
@@ -2022,3 +2037,450 @@ def load_hf_moe_int4_streaming(
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return model.eval(), n_quant
+
+
+class _FrozenLoraLinear(nn.Module):
+    """Frozen additive LoRA wrapper for quantized Linear layers (e.g. bitsandbytes NF4)."""
+
+    def __init__(
+        self,
+        base_layer: nn.Module,
+        lora_a: torch.Tensor,
+        lora_b: torch.Tensor,
+        scale: float,
+        *,
+        compute_dtype: torch.dtype,
+    ) -> None:
+        super().__init__()
+        self.base_layer = base_layer
+        dev = base_layer.weight.device
+        self.register_buffer("lora_a", lora_a.to(device=dev, dtype=compute_dtype).contiguous())
+        self.register_buffer("lora_b", lora_b.to(device=dev, dtype=compute_dtype).contiguous())
+        self.scale = float(scale)
+
+    @property
+    def weight(self):
+        return self.base_layer.weight
+
+    @property
+    def bias(self):
+        return getattr(self.base_layer, "bias", None)
+
+    @property
+    def in_features(self) -> int:
+        return int(self.base_layer.in_features)
+
+    @property
+    def out_features(self) -> int:
+        return int(self.base_layer.out_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base_layer(x)
+        delta = F.linear(F.linear(x.to(dtype=self.lora_a.dtype), self.lora_a), self.lora_b) * self.scale
+        return out + delta.to(dtype=out.dtype)
+
+
+def _match_peft_pattern(pattern: dict | None, module_name: str, default_val: float | int):
+    """Match PEFT `rank_pattern` / `alpha_pattern` using PEFT's exact `get_pattern_key` rule."""
+    if not pattern:
+        return default_val
+    for key, val in pattern.items():
+        if re.match(rf"(.*\.)?({key})$", module_name) is not None:
+            return val
+    return default_val
+
+
+def _is_commit_sha(rev: str | None) -> bool:
+    return isinstance(rev, str) and len(rev) == 40 and all(c in "0123456789abcdefABCDEF" for c in rev)
+
+
+def _extract_hf_snapshot_revision(path: Path) -> str | None:
+    parts = path.parts
+    for i, part in enumerate(parts[:-1]):
+        if part == "snapshots":
+            rev = parts[i + 1]
+            if _is_commit_sha(rev):
+                return rev
+    return None
+
+
+def _resolve_peft_lora_files(
+    peft_lora_id: str | Path,
+    *,
+    revision: str | None = None,
+) -> tuple[Path, Path, bool, str | None, str]:
+    local_dir = Path(peft_lora_id)
+    if local_dir.is_dir():
+        for sub in ("", "vllm"):
+            base = (local_dir / sub if sub else local_dir).resolve()
+            cfg_p = base / "adapter_config.json"
+            w_p = base / "adapter_model.safetensors"
+            if cfg_p.is_file() and w_p.is_file():
+                return cfg_p, w_p, True, None, str(base)
+        raise FileNotFoundError(
+            f"PEFT LoRA files (adapter_config.json + adapter_model.safetensors) not found in {local_dir}"
+        )
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    repo_id = str(peft_lora_id)
+    pinned_rev: str | None = revision if _is_commit_sha(revision) else None
+    if pinned_rev is None:
+        try:
+            info_kw: dict = {"revision": revision} if revision else {}
+            sha = getattr(HfApi().model_info(repo_id, **info_kw), "sha", None)
+            if _is_commit_sha(sha):
+                pinned_rev = sha
+        except Exception:
+            pinned_rev = None
+
+    last_err: Exception | None = None
+    for sub in ("", "vllm/"):
+        try:
+            cfg_rev_arg = pinned_rev or revision
+            dl_cfg_kw: dict = {"revision": cfg_rev_arg} if cfg_rev_arg else {}
+            cfg_p = Path(hf_hub_download(repo_id, f"{sub}adapter_config.json", **dl_cfg_kw))
+            file_rev = pinned_rev or _extract_hf_snapshot_revision(cfg_p)
+            w_rev_arg = file_rev or revision
+            dl_w_kw: dict = {"revision": w_rev_arg} if w_rev_arg else {}
+            w_p = Path(hf_hub_download(repo_id, f"{sub}adapter_model.safetensors", **dl_w_kw))
+            resolved_rev = file_rev or _extract_hf_snapshot_revision(w_p) or (revision if _is_commit_sha(revision) else None)
+            return cfg_p, w_p, False, resolved_rev, repo_id
+        except Exception as err:
+            last_err = err
+    raise FileNotFoundError(
+        f"Failed to download PEFT LoRA adapter_config.json + adapter_model.safetensors from {repo_id!r}: {last_err}"
+    ) from last_err
+
+
+def _sha256_peft_lora_bytes(cfg_bytes: bytes, weights_bytes: bytes) -> str:
+    h = hashlib.sha256()
+    h.update(cfg_bytes)
+    h.update(b"\0")
+    h.update(weights_bytes)
+    h.update(b"\0")
+    return h.hexdigest()
+
+
+def _sha256_peft_lora_files(cfg_path: Path, weights_path: Path) -> str:
+    h = hashlib.sha256()
+    for p in (cfg_path, weights_path):
+        with p.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def resolve_peft_lora_identity(
+    peft_lora_id: str | Path,
+    *,
+    revision: str | None = None,
+) -> dict[str, str | None]:
+    """Resolve canonical source dir / pinned Hub commit and content SHA-256 for a PEFT LoRA adapter."""
+    cfg_path, weights_path, _, resolved_rev, source = _resolve_peft_lora_files(peft_lora_id, revision=revision)
+    return {
+        "source": source,
+        "sha256": _sha256_peft_lora_files(cfg_path, weights_path),
+        "revision": resolved_rev,
+        "cfg_path": str(cfg_path),
+        "weights_path": str(weights_path),
+    }
+
+
+def merge_peft_lora_into_hf_model(
+    model: nn.Module,
+    peft_lora_id: str | Path,
+    *,
+    compute_dtype: torch.dtype | None = None,
+    revision: str | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[int, int]:
+    """Apply a PEFT LoRA adapter onto an HF teacher model without requiring the `peft` package.
+
+    Validates the full adapter (config, digest, every target module, pair completeness, and shapes)
+    against immutable file bytes before mutating any module. Floating-point `nn.Linear` layers are
+    merged with FP32 accumulation (`W + scale * B @ A`), cloning any weight shared with another
+    module (e.g. tied `lm_head` / `embed_tokens`) so the tied peer is never mutated. Quantized
+    linear layers (e.g. bitsandbytes NF4 `Linear4bit`) are wrapped with `_FrozenLoraLinear`.
+    """
+    from safetensors.torch import load as load_safetensors_bytes
+
+    cfg_path, weights_path, _, _, _ = _resolve_peft_lora_files(peft_lora_id, revision=revision)
+    cfg_bytes = cfg_path.read_bytes()
+    weights_bytes = weights_path.read_bytes()
+    actual_sha256 = _sha256_peft_lora_bytes(cfg_bytes, weights_bytes)
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise ValueError(
+            f"PEFT LoRA content changed before merge for {peft_lora_id!r}: "
+            f"expected sha256 {expected_sha256!r}, got {actual_sha256!r}"
+        )
+
+    cfg = json.loads(cfg_bytes.decode("utf-8"))
+    del cfg_bytes
+
+    peft_type = str(cfg.get("peft_type", "")).upper()
+    if peft_type != "LORA":
+        raise ValueError(f"Unsupported PEFT adapter type {peft_type!r} in {peft_lora_id!r} (expected 'LORA')")
+    init_w = cfg.get("init_lora_weights", True)
+    if not (type(init_w) is bool or init_w == "gaussian"):
+        raise ValueError(
+            f"Unsupported PEFT LoRA `init_lora_weights={init_w!r}` in {peft_lora_id!r} "
+            "(only additive True/False/'gaussian' initializers are supported; convert PiSSA/OLoRA adapters first)"
+        )
+    for bad_flag in (
+        "use_dora",
+        "fan_in_fan_out",
+        "lora_bias",
+        "use_qalora",
+        "alora_invocation_tokens",
+        "trainable_token_indices",
+        "use_bdlora",
+        "corda_config",
+        "eva_config",
+        "loftq_config",
+        "megatron_config",
+        "arrow_config",
+        "layer_replication",
+        "ensure_weight_tying",
+    ):
+        if cfg.get(bad_flag):
+            raise ValueError(f"Unsupported PEFT LoRA option `{bad_flag}={cfg[bad_flag]!r}` in {peft_lora_id!r}")
+    if cfg.get("modules_to_save"):
+        raise ValueError(f"Unsupported PEFT LoRA `modules_to_save` in {peft_lora_id!r}: {cfg['modules_to_save']!r}")
+    if cfg.get("target_parameters"):
+        raise ValueError(
+            f"Unsupported PEFT LoRA `target_parameters` in {peft_lora_id!r}: {cfg['target_parameters']!r}"
+        )
+
+    base_r = int(cfg["r"])
+    base_alpha = float(cfg["lora_alpha"])
+    if base_r <= 0:
+        raise ValueError(f"Invalid PEFT LoRA rank r={base_r} in {peft_lora_id!r}")
+    use_rslora = bool(cfg.get("use_rslora", False))
+    rank_pattern = cfg.get("rank_pattern") or {}
+    alpha_pattern = cfg.get("alpha_pattern") or {}
+
+    named_modules = dict(model.named_modules())
+
+    def _resolve_target_name(raw_prefix: str) -> str:
+        name = raw_prefix
+        while name.startswith("base_model.model."):
+            name = name[len("base_model.model.") :]
+        candidates = [name]
+        if name.startswith("model.language_model."):
+            candidates.append("model." + name[len("model.language_model.") :])
+        elif name.startswith("model."):
+            candidates.append("model.language_model." + name[len("model.") :])
+        for cand in candidates:
+            if cand in named_modules:
+                return cand
+        raise ValueError(f"PEFT LoRA target module not found in model: {raw_prefix!r} (tried {candidates})")
+
+    # Load immutable verified tensor bytes once, then validate the entire plan before any mutation.
+    tensors = load_safetensors_bytes(weights_bytes)
+    del weights_bytes
+
+    pairs: dict[str, dict[str, str]] = {}
+    for k in tensors.keys():
+        if k.endswith(".lora_A.weight"):
+            mod_raw, kind = k[: -len(".lora_A.weight")], "A"
+        elif k.endswith(".lora_B.weight"):
+            mod_raw, kind = k[: -len(".lora_B.weight")], "B"
+        elif k.endswith(".lora_A.default.weight"):
+            mod_raw, kind = k[: -len(".lora_A.default.weight")], "A"
+        elif k.endswith(".lora_B.default.weight"):
+            mod_raw, kind = k[: -len(".lora_B.default.weight")], "B"
+        else:
+            raise ValueError(f"Unexpected tensor key in PEFT LoRA {peft_lora_id!r}: {k!r}")
+        slot = pairs.setdefault(mod_raw, {})
+        if kind in slot:
+            raise ValueError(f"Duplicate PEFT LoRA {kind} tensor for module {mod_raw!r}")
+        slot[kind] = k
+
+    if not pairs:
+        raise ValueError(f"PEFT LoRA {peft_lora_id!r} contains no LoRA A/B weight pairs")
+
+    # Phase 1: Full pre-flight validation (zero model mutation if anything fails)
+    plan: list[tuple[str, str, str, float, str]] = []
+    seen_targets: set[str] = set()
+    for mod_raw, ab in sorted(pairs.items()):
+        if "A" not in ab or "B" not in ab:
+            raise ValueError(f"Incomplete PEFT LoRA pair for module {mod_raw!r}: has {sorted(ab.keys())}")
+        stripped_raw = mod_raw
+        while stripped_raw.startswith("base_model.model."):
+            stripped_raw = stripped_raw[len("base_model.model.") :]
+        target_name = _resolve_target_name(mod_raw)
+        if target_name in seen_targets:
+            raise ValueError(f"Duplicate PEFT LoRA entries targeting the same module {target_name!r}")
+        seen_targets.add(target_name)
+        mod = named_modules[target_name]
+
+        # Match PEFT rank/alpha patterns against the adapter's original module name (not remapped path)
+        r_mod = int(_match_peft_pattern(rank_pattern, stripped_raw, base_r))
+        alpha_mod = float(_match_peft_pattern(alpha_pattern, stripped_raw, base_alpha))
+        if r_mod <= 0:
+            raise ValueError(f"Invalid PEFT LoRA rank {r_mod} for {target_name!r}")
+        scale = alpha_mod / (math.sqrt(r_mod) if use_rslora else float(r_mod))
+
+        a = tensors[ab["A"]]
+        b = tensors[ab["B"]]
+        if a.ndim != 2 or b.ndim != 2:
+            raise ValueError(
+                f"Expected 2D PEFT LoRA tensors for {target_name!r}, got A={tuple(a.shape)}, B={tuple(b.shape)}"
+            )
+        if a.shape[0] != r_mod or b.shape[1] != r_mod:
+            raise ValueError(
+                f"PEFT LoRA rank mismatch for {target_name!r}: expected r={r_mod}, "
+                f"got A={tuple(a.shape)}, B={tuple(b.shape)}"
+            )
+
+        in_f = getattr(mod, "in_features", None)
+        out_f = getattr(mod, "out_features", None)
+        if in_f is None or out_f is None:
+            raise TypeError(f"PEFT LoRA target {target_name!r} ({type(mod).__name__}) is not a Linear module")
+        if a.shape[1] != int(in_f) or b.shape[0] != int(out_f):
+            raise ValueError(
+                f"PEFT LoRA shape mismatch for {target_name!r}: module is ({out_f}, {in_f}), "
+                f"got A={tuple(a.shape)}, B={tuple(b.shape)}"
+            )
+
+        if (
+            isinstance(mod, nn.Linear)
+            and mod.weight.is_floating_point()
+            and not hasattr(mod.weight, "quant_state")
+        ):
+            mode = "merge"
+        elif hasattr(mod, "weight") and hasattr(mod.weight, "quant_state"):
+            mode = "wrap"
+        else:
+            raise TypeError(
+                f"PEFT LoRA target {target_name!r} ({type(mod).__name__}, dtype={getattr(getattr(mod, 'weight', None), 'dtype', None)}) "
+                "cannot be merged or wrapped"
+            )
+        plan.append((target_name, ab["A"], ab["B"], scale, mode))
+
+    # Phase 2a: Compute and stage ALL dense merged weights (on CPU when GPU-backed so VRAM stays O(1)),
+    # untied/independent clones, and quantized wrappers BEFORE publishing any mutation to `model`.
+    # If any allocation or BLAS workspace call fails (e.g. CUDA OOM on target k), `model` stays 100% untouched.
+    def _has_internal_overlap(t: torch.Tensor) -> bool:
+        if t.is_contiguous():
+            return False
+        dims = [(abs(int(st)), int(sz)) for sz, st in zip(t.shape, t.stride()) if int(sz) > 1]
+        if not dims:
+            return False
+        if any(st == 0 for st, _ in dims):
+            return True
+        dims.sort(key=lambda pair: pair[0])
+        max_offset = 0
+        for st, sz in dims:
+            if st <= max_offset:
+                return True
+            max_offset += (sz - 1) * st
+        return False
+
+    storage_owners: dict[int, set[str]] = {}
+    for pname, p in model.named_parameters(remove_duplicate=False):
+        try:
+            ptr = p.untyped_storage().data_ptr()
+        except Exception:
+            continue
+        storage_owners.setdefault(ptr, set()).add(pname)
+
+    max_w_elems: dict[torch.device, int] = {}
+    max_a_elems: dict[torch.device, int] = {}
+    max_b_elems: dict[torch.device, int] = {}
+    staged_untied: dict[str, nn.Parameter] = {}
+    staged_wrapped: dict[str, _FrozenLoraLinear] = {}
+    staged_merged: dict[str, torch.Tensor] = {}
+    staged_owners_sim: dict[int, set[str]] = {ptr: set(names) for ptr, names in storage_owners.items()}
+
+    with torch.no_grad():
+        for target_name, a_key, b_key, scale, mode in plan:
+            mod = named_modules[target_name]
+            a = tensors[a_key]
+            b = tensors[b_key]
+            if mode == "merge":
+                w = mod.weight
+                dev = w.device
+                max_w_elems[dev] = max(max_w_elems.get(dev, 0), w.numel())
+                max_a_elems[dev] = max(max_a_elems.get(dev, 0), a.numel())
+                max_b_elems[dev] = max(max_b_elems.get(dev, 0), b.numel())
+                ptr = w.untyped_storage().data_ptr()
+                owners = staged_owners_sim.get(ptr, set())
+                if len(owners) > 1 or _has_internal_overlap(w):
+                    w_key = f"{target_name}.weight" if target_name else "weight"
+                    owners.discard(w_key)
+                    staged_untied[target_name] = nn.Parameter(
+                        torch.empty(w.shape, device=w.device, dtype=w.dtype),
+                        requires_grad=w.requires_grad,
+                    )
+            else:
+                c_dtype = compute_dtype if compute_dtype is not None else torch.bfloat16
+                staged_wrapped[target_name] = _FrozenLoraLinear(mod, a, b, scale, compute_dtype=c_dtype)
+
+        scratch_by_dev: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {
+            dev: (
+                torch.empty(max_w_elems[dev], device=dev, dtype=torch.float32),
+                torch.empty(max_a_elems[dev], device=dev, dtype=torch.float32),
+                torch.empty(max_b_elems[dev], device=dev, dtype=torch.float32),
+            )
+            for dev in max_w_elems
+        }
+
+        for target_name, a_key, b_key, scale, mode in plan:
+            if mode != "merge":
+                continue
+            mod = named_modules[target_name]
+            w = mod.weight
+            out_f, in_f = w.shape
+            a = tensors[a_key]
+            b = tensors[b_key]
+            r_mod = a.shape[0]
+            s_w, s_a, s_b = scratch_by_dev[w.device]
+            buf_w = s_w[: out_f * in_f].view(out_f, in_f)
+            buf_a = s_a[: r_mod * in_f].view(r_mod, in_f)
+            buf_b = s_b[: out_f * r_mod].view(out_f, r_mod)
+            buf_w.copy_(w)
+            buf_a.copy_(a)
+            buf_b.copy_(b)
+            buf_w.addmm_(buf_b, buf_a, beta=1.0, alpha=scale)
+            # Stage finished weight in host RAM (`copy=True` so CPU FP32 never aliases `scratch_by_dev`),
+            # except noncontiguous untied GPU weights which stage on `w.device` so Phase 2b `copy_` never allocates.
+            stage_dev = (
+                w.device
+                if (w.device.type != "cpu" and not w.is_contiguous() and target_name not in staged_untied)
+                else "cpu"
+            )
+            staged_merged[target_name] = buf_w.to(device=stage_dev, dtype=w.dtype, copy=True).contiguous()
+
+        scratch_by_dev.clear()
+        tensors.clear()
+
+        # Phase 2b: Atomic publish (zero remaining matmuls or scratch allocations)
+        n_merged = 0
+        n_wrapped = 0
+        for target_name, _, _, _, mode in plan:
+            mod = named_modules[target_name]
+            if mode == "merge":
+                merged_cpu = staged_merged.pop(target_name)
+                if target_name in staged_untied:
+                    new_param = staged_untied.pop(target_name)
+                    new_param.data.copy_(merged_cpu)
+                    mod.weight = new_param
+                else:
+                    mod.weight.data.copy_(merged_cpu)
+                del merged_cpu
+                n_merged += 1
+            else:
+                parent_name, _, child_name = target_name.rpartition(".")
+                parent = named_modules[parent_name] if parent_name else model
+                wrapped = staged_wrapped.pop(target_name)
+                setattr(parent, child_name, wrapped)
+                named_modules[target_name] = wrapped
+                n_wrapped += 1
+
+    return n_merged, n_wrapped

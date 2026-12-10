@@ -329,6 +329,10 @@ def _validate_resume_state(
     router_hnov_scale: float | None = None,
     load_in_4bit: bool | None = None,
     moe_int4: bool | None = None,
+    peft_lora: str | None = None,
+    peft_lora_sha256: str | None = None,
+    peft_lora_revision: str | None = None,
+    adapter_config: dict | None = None,
     legacy_report: dict | None = None,
 ) -> None:
     checks = [
@@ -356,6 +360,54 @@ def _validate_resume_state(
         checks.append(("load_in_4bit", bool(load_in_4bit)))
     if moe_int4 is not None:
         checks.append(("moe_int4", bool(moe_int4)))
+    if "peft_lora" in saved or peft_lora is not None:
+        prev_lora = saved.get("peft_lora", None)
+        if prev_lora != peft_lora:
+            raise ValueError(
+                f"Resume peft_lora mismatch: checkpoint has {prev_lora!r}, got {peft_lora!r}. "
+                f"Use a new --out-dir or omit --resume when changing training settings."
+            )
+    if peft_lora is not None:
+        prev_sha = saved.get("peft_lora_sha256")
+        if prev_sha != peft_lora_sha256:
+            raise ValueError(
+                f"Resume peft_lora_sha256 mismatch: checkpoint has {prev_sha!r}, got {peft_lora_sha256!r}. "
+                f"The PEFT LoRA weights changed on disk or on the Hub."
+            )
+        prev_rev = saved.get("peft_lora_revision")
+        if prev_rev != peft_lora_revision:
+            raise ValueError(
+                f"Resume peft_lora_revision mismatch: checkpoint has {prev_rev!r}, got {peft_lora_revision!r}."
+            )
+    elif saved.get("peft_lora_sha256") is not None or saved.get("peft_lora_revision") is not None:
+        raise ValueError(
+            "Resume peft_lora mismatch: checkpoint has peft_lora identity metadata without peft_lora."
+        )
+    if adapter_config is not None and not isinstance(adapter_config, dict):
+        raise ValueError("Resume adapter_config invalid: adapter_config.json must be a JSON object.")
+    if peft_lora is not None and adapter_config is None:
+        raise ValueError(
+            "Resume adapter_config missing: adapter_config.json is required to verify peft_lora identity."
+        )
+    if adapter_config is not None:
+        ad_lora = adapter_config.get("peft_lora", None)
+        if ad_lora != peft_lora:
+            raise ValueError(
+                f"Resume adapter_config peft_lora mismatch: adapter_config.json has {ad_lora!r}, "
+                f"train_state/request has {peft_lora!r}. Checkpoint files are out of sync."
+            )
+        ad_sha = adapter_config.get("peft_lora_sha256", None)
+        if ad_sha != peft_lora_sha256:
+            raise ValueError(
+                f"Resume adapter_config peft_lora_sha256 mismatch: adapter_config.json has {ad_sha!r}, "
+                f"got {peft_lora_sha256!r}. Checkpoint files are out of sync."
+            )
+        ad_rev = adapter_config.get("peft_lora_revision", None)
+        if ad_rev != peft_lora_revision:
+            raise ValueError(
+                f"Resume adapter_config peft_lora_revision mismatch: adapter_config.json has {ad_rev!r}, "
+                f"got {peft_lora_revision!r}. Checkpoint files are out of sync."
+            )
     report_matches = (
         legacy_report is not None
         and saved.get("stage") == "done"
@@ -418,11 +470,14 @@ def _load_hf_teacher(
     *,
     load_in_4bit: bool = False,
     moe_int4: bool = False,
+    peft_lora: str | None = None,
+    peft_lora_revision: str | None = None,
+    peft_lora_sha256: str | None = None,
 ):
     import importlib.util
     from transformers import AutoModelForCausalLM
 
-    from ark_gdn.distill import load_hf_moe_int4_streaming
+    from ark_gdn.distill import load_hf_moe_int4_streaming, merge_peft_lora_into_hf_model
 
     if load_in_4bit and moe_int4:
         raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
@@ -434,31 +489,44 @@ def _load_hf_teacher(
             f"Stream-loaded {model_id} and quantized {n_q} frozen 3D MoE expert layers to symmetric INT4 (gs=32) on {target_dev}.",
             flush=True,
         )
-        return model
+    else:
+        has_accelerate = importlib.util.find_spec("accelerate") is not None
+        kw: dict = {"dtype": dtype}
+        if load_in_4bit:
+            from transformers import BitsAndBytesConfig
 
-    has_accelerate = importlib.util.find_spec("accelerate") is not None
-    kw: dict = {"dtype": dtype}
-    if load_in_4bit:
-        from transformers import BitsAndBytesConfig
+            kw["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=dtype,
+            )
+            kw["device_map"] = {"": 0}
+        elif torch.cuda.is_available() and has_accelerate:
+            kw["low_cpu_mem_usage"] = True
+            kw["device_map"] = {"": 0}
+        try:
+            model = AutoModelForCausalLM.from_pretrained(model_id, **kw)
+        except ValueError as err:
+            if "Unrecognized configuration class" not in str(err):
+                raise
+            from transformers import AutoModelForImageTextToText
 
-        kw["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=dtype,
+            model = AutoModelForImageTextToText.from_pretrained(model_id, **kw)
+
+    if peft_lora:
+        n_merged, n_wrapped = merge_peft_lora_into_hf_model(
+            model,
+            peft_lora,
+            compute_dtype=dtype,
+            revision=peft_lora_revision,
+            expected_sha256=peft_lora_sha256,
         )
-        kw["device_map"] = {"": 0}
-    elif torch.cuda.is_available() and has_accelerate:
-        kw["low_cpu_mem_usage"] = True
-        kw["device_map"] = {"": 0}
-    try:
-        return AutoModelForCausalLM.from_pretrained(model_id, **kw)
-    except ValueError as err:
-        if "Unrecognized configuration class" not in str(err):
-            raise
-        from transformers import AutoModelForImageTextToText
-
-        return AutoModelForImageTextToText.from_pretrained(model_id, **kw)
+        print(
+            f"Applied PEFT LoRA {peft_lora} onto teacher (merged={n_merged}, wrapped={n_wrapped}).",
+            flush=True,
+        )
+    return model
 
 
 @torch.no_grad()
@@ -548,6 +616,11 @@ def main() -> None:
         action="store_true",
         help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/linear_attention/lm_head in BF16 (fits 35B MoE in ~20.5 GB VRAM)",
     )
+    p.add_argument(
+        "--peft-lora",
+        default=None,
+        help="Optional HF repo or local dir of a PEFT LoRA adapter to merge (or wrap on 4-bit) into the frozen teacher before distillation",
+    )
     p.add_argument("--sink-tokens", type=int, default=4)
     p.add_argument("--local-window", type=int, default=64)
     p.add_argument("--block-span", type=int, default=16)
@@ -603,21 +676,96 @@ def main() -> None:
         raise ValueError("--load-in-4bit requires CUDA")
     if args.load_in_4bit and args.moe_int4:
         raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
+    if args.peft_lora is not None and not args.peft_lora.strip():
+        raise ValueError("--peft-lora cannot be blank")
+    raw_peft_lora = args.peft_lora.strip() if args.peft_lora is not None else None
+
+    from ark_gdn.distill import resolve_peft_lora_identity
+
+    peft_lora: str | None = None
+    peft_lora_sha256: str | None = None
+    peft_lora_revision: str | None = None
 
     s1_start = 0
     s3_start = 0
+    saved_resume: dict | None = None
+    ad_cfg_resume: dict | None = None
+    legacy_report: dict | None = None
     if args.resume and state_file.exists():
-        saved = json.loads(state_file.read_text())
+        saved_resume = json.loads(state_file.read_text())
+        ad_cfg_file = out_dir / "adapter_config.json"
+        if ad_cfg_file.is_file():
+            ad_cfg_resume = json.loads(ad_cfg_file.read_text())
+            if not isinstance(ad_cfg_resume, dict):
+                raise ValueError(f"Resume adapter_config invalid: {ad_cfg_file} must be a JSON object.")
+        elif saved_resume.get("peft_lora") is not None and raw_peft_lora is not None:
+            raise ValueError(
+                f"Resume adapter_config missing: {ad_cfg_file} is required to verify peft_lora identity."
+            )
         report_file = out_dir / "side_adapter_report.json"
-        legacy_report = None
         if (
-            saved.get("stage") == "done"
+            saved_resume.get("stage") == "done"
             and report_file.is_file()
             and report_file.stat().st_mtime_ns >= state_file.stat().st_mtime_ns
         ):
             legacy_report = json.loads(report_file.read_text())
+        # Fail fast before any LoRA Hub download if presence/absence already disagrees
+        if raw_peft_lora is None and (
+            saved_resume.get("peft_lora") is not None
+            or (ad_cfg_resume is not None and ad_cfg_resume.get("peft_lora") is not None)
+        ):
+            _validate_resume_state(
+                saved_resume,
+                model_id=args.model,
+                seq_len=args.seq_len,
+                stage3_seq_len=s3_seq_len,
+                niah_mix_prob=args.niah_mix_prob,
+                kv_budget=args.kv_budget,
+                batch_size=args.batch_size,
+                grad_accum=args.grad_accum,
+                stage1_niah_mix_prob=s1_niah_mix_prob,
+                niah_max_needles=args.niah_max_needles,
+                niah_chain_prob=args.niah_chain_prob,
+                router_sem_mode=args.router_sem_mode,
+                router_sem_scale=router_sem_scale,
+                router_hnov_scale=router_hnov_scale,
+                load_in_4bit=args.load_in_4bit,
+                moe_int4=args.moe_int4,
+                peft_lora=None,
+                adapter_config=ad_cfg_resume,
+                legacy_report=legacy_report,
+            )
+        if raw_peft_lora is not None and saved_resume.get("peft_lora") is None:
+            raise ValueError(
+                f"Resume peft_lora mismatch: checkpoint has None, got {raw_peft_lora!r}. "
+                f"Use a new --out-dir or omit --resume when changing training settings."
+            )
+
+    if raw_peft_lora is not None:
+        saved_lora = saved_resume.get("peft_lora") if saved_resume is not None else None
+        if (
+            saved_resume is not None
+            and not Path(raw_peft_lora).is_dir()
+            and saved_lora is not None
+            and raw_peft_lora != saved_lora
+        ):
+            raise ValueError(
+                f"Resume peft_lora mismatch: checkpoint has {saved_lora!r}, got {raw_peft_lora!r}. "
+                f"Use a new --out-dir or omit --resume when changing training settings."
+            )
+        pinned_rev = (
+            saved_resume.get("peft_lora_revision")
+            if (saved_resume is not None and raw_peft_lora == saved_lora)
+            else None
+        )
+        lora_id = resolve_peft_lora_identity(raw_peft_lora, revision=pinned_rev)
+        peft_lora = lora_id["source"]
+        peft_lora_sha256 = lora_id["sha256"]
+        peft_lora_revision = lora_id["revision"]
+
+    if saved_resume is not None:
         _validate_resume_state(
-            saved,
+            saved_resume,
             model_id=args.model,
             seq_len=args.seq_len,
             stage3_seq_len=s3_seq_len,
@@ -633,19 +781,30 @@ def main() -> None:
             router_hnov_scale=router_hnov_scale,
             load_in_4bit=args.load_in_4bit,
             moe_int4=args.moe_int4,
+            peft_lora=peft_lora,
+            peft_lora_sha256=peft_lora_sha256,
+            peft_lora_revision=peft_lora_revision,
+            adapter_config=ad_cfg_resume,
             legacy_report=legacy_report,
         )
-        s1_start = min(int(saved.get("stage1_step", 0)), args.stage1_steps)
-        s3_start = min(int(saved.get("stage3_step", 0)), args.stage3_steps)
+        s1_start = min(int(saved_resume.get("stage1_step", 0)), args.stage1_steps)
+        s3_start = min(int(saved_resume.get("stage3_step", 0)), args.stage3_steps)
 
     q_tag = "4-bit NF4 -> " if args.load_in_4bit else ("MoE INT4-gs32 -> " if args.moe_int4 else "")
+    lora_tag = f" + LoRA {peft_lora}" if peft_lora else ""
     print(
-        f"Loading frozen teacher {args.model} ({q_tag}{dtype}, device={device})...",
+        f"Loading frozen teacher {args.model}{lora_tag} ({q_tag}{dtype}, device={device})...",
         flush=True,
     )
     tok = AutoTokenizer.from_pretrained(args.model)
     teacher = _load_hf_teacher(
-        args.model, dtype=dtype, load_in_4bit=args.load_in_4bit, moe_int4=args.moe_int4
+        args.model,
+        dtype=dtype,
+        load_in_4bit=args.load_in_4bit,
+        moe_int4=args.moe_int4,
+        peft_lora=peft_lora,
+        peft_lora_revision=peft_lora_revision,
+        peft_lora_sha256=peft_lora_sha256,
     ).eval()
     for param in teacher.parameters():
         param.requires_grad_(False)
@@ -808,7 +967,15 @@ def main() -> None:
         torch.cuda.reset_peak_memory_stats(device)
 
     def _save_ckpt(stage_name: str, s1_done: int, s3_done: int) -> None:
-        export_side_adapter(student, out_dir, weight_dtype=torch.float32, base_model_id=args.model)
+        export_side_adapter(
+            student,
+            out_dir,
+            weight_dtype=torch.float32,
+            base_model_id=args.model,
+            peft_lora=peft_lora,
+            peft_lora_sha256=peft_lora_sha256,
+            peft_lora_revision=peft_lora_revision,
+        )
         _atomic_write_json(
             state_file,
             {
@@ -830,6 +997,9 @@ def main() -> None:
                 "grad_accum": args.grad_accum,
                 "load_in_4bit": bool(args.load_in_4bit),
                 "moe_int4": bool(args.moe_int4),
+                "peft_lora": peft_lora,
+                "peft_lora_sha256": peft_lora_sha256,
+                "peft_lora_revision": peft_lora_revision,
             },
         )
 
@@ -891,7 +1061,15 @@ def main() -> None:
     print(f"[Calibrate] streaming threshold target={100*args.kv_budget:.1f}% -> in_sample_quantile={100*realized_cal:.2f}%", flush=True)
 
     # Export final compact BF16 side-adapter + mark train_state done
-    out_path = export_side_adapter(student, out_dir, weight_dtype=dtype, base_model_id=args.model)
+    out_path = export_side_adapter(
+        student,
+        out_dir,
+        weight_dtype=dtype,
+        base_model_id=args.model,
+        peft_lora=peft_lora,
+        peft_lora_sha256=peft_lora_sha256,
+        peft_lora_revision=peft_lora_revision,
+    )
     _atomic_write_json(
         state_file,
         {
@@ -913,6 +1091,9 @@ def main() -> None:
             "grad_accum": args.grad_accum,
             "load_in_4bit": bool(args.load_in_4bit),
             "moe_int4": bool(args.moe_int4),
+            "peft_lora": peft_lora,
+            "peft_lora_sha256": peft_lora_sha256,
+            "peft_lora_revision": peft_lora_revision,
         },
     )
     ad_file = out_path / "ark_gdn_adapter.safetensors"
@@ -921,6 +1102,9 @@ def main() -> None:
 
     results: dict = {
         "teacher_model": args.model,
+        "peft_lora": peft_lora,
+        "peft_lora_sha256": peft_lora_sha256,
+        "peft_lora_revision": peft_lora_revision,
         "adapter_params": n_adapt,
         "adapted_layers": n_adapted_layers,
         "total_layers": len(student.layers),

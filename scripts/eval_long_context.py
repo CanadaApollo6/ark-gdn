@@ -28,7 +28,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from ark_gdn.distill import convert_hf_to_block_exit_adapter, load_side_adapter
+from ark_gdn.distill import convert_hf_to_block_exit_adapter, load_side_adapter, resolve_peft_lora_identity
 from scripts.distill_side_adapter import _load_hf_teacher, iter_hf_tokens
 
 
@@ -201,20 +201,50 @@ def main() -> None:
     p.add_argument("--fineweb-haystack", action="store_true", help="Use FineWeb-Edu prose instead of local code glob")
     p.add_argument("--load-in-4bit", action="store_true", help="Load frozen backbone in 4-bit NF4 (bitsandbytes) for 8B-14B+ eval on 24 GB GPUs")
     p.add_argument("--moe-int4", action="store_true", help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/lm_head in BF16")
+    p.add_argument("--peft-lora", default=None, help="Optional PEFT LoRA repo or local dir (defaults to adapter_config.json peft_lora if present)")
+    p.add_argument("--no-peft-lora", action="store_true", help="Ignore adapter_config.json peft_lora and evaluate on the unmodified base model")
     p.add_argument("--out", default=None, help="Optional JSON output path")
     args = p.parse_args()
 
     ad_dir = Path(args.adapter_dir)
     ad_cfg = json.loads((ad_dir / "adapter_config.json").read_text())
     model_id = args.model or ad_cfg["base_model_id"]
+    if args.no_peft_lora and args.peft_lora is not None:
+        raise ValueError("Pass either --peft-lora or --no-peft-lora, not both")
+    if args.peft_lora is not None and not args.peft_lora.strip():
+        raise ValueError("--peft-lora cannot be blank; pass --no-peft-lora to disable the recorded LoRA")
+    override_lora = args.peft_lora.strip() if args.peft_lora is not None else None
+    using_recorded_lora = (not args.no_peft_lora) and (override_lora is None) and bool(ad_cfg.get("peft_lora"))
+    raw_lora = None if args.no_peft_lora else (override_lora if override_lora is not None else ad_cfg.get("peft_lora"))
+    peft_lora: str | None = None
+    peft_lora_sha256: str | None = None
+    peft_lora_revision: str | None = None
+    if raw_lora:
+        pinned_rev = ad_cfg.get("peft_lora_revision") if using_recorded_lora else None
+        lora_id = resolve_peft_lora_identity(raw_lora, revision=pinned_rev)
+        if using_recorded_lora and ad_cfg.get("peft_lora_sha256") and lora_id["sha256"] != ad_cfg["peft_lora_sha256"]:
+            raise ValueError(
+                f"Recorded peft_lora_sha256 mismatch for {raw_lora!r}: adapter_config.json has "
+                f"{ad_cfg['peft_lora_sha256']!r}, resolved files have {lora_id['sha256']!r}"
+            )
+        peft_lora = lora_id["source"]
+        peft_lora_sha256 = lora_id["sha256"]
+        peft_lora_revision = lora_id["revision"]
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
     q_tag = "4-bit NF4 " if args.load_in_4bit else ("MoE INT4-gs32 " if args.moe_int4 else "")
-    print(f"Loading {model_id} + side-adapter {ad_dir} ({q_tag}{dtype})...", flush=True)
+    lora_tag = f" + LoRA {peft_lora}" if peft_lora else ""
+    print(f"Loading {model_id}{lora_tag} + side-adapter {ad_dir} ({q_tag}{dtype})...", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id)
     teacher = _load_hf_teacher(
-        model_id, dtype=dtype, load_in_4bit=args.load_in_4bit, moe_int4=args.moe_int4
+        model_id,
+        dtype=dtype,
+        load_in_4bit=args.load_in_4bit,
+        moe_int4=args.moe_int4,
+        peft_lora=peft_lora,
+        peft_lora_revision=peft_lora_revision,
+        peft_lora_sha256=peft_lora_sha256,
     ).eval()
     if not args.load_in_4bit and not args.moe_int4 and not hasattr(teacher, "hf_device_map"):
         teacher.to(device)
@@ -253,6 +283,9 @@ def main() -> None:
 
     report: dict = {
         "model": model_id,
+        "peft_lora": peft_lora,
+        "peft_lora_sha256": peft_lora_sha256,
+        "peft_lora_revision": peft_lora_revision,
         "adapter_dir": str(ad_dir),
         "haystack": "fineweb-edu" if args.fineweb_haystack else args.haystack_glob,
         "arms": {},

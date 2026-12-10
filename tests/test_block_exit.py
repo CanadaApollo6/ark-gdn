@@ -1610,3 +1610,805 @@ def test_resume_validates_moe_int4_and_eval_script_help(tmp_path) -> None:
     )
     assert proc.returncode == 0, f"direct eval_long_context.py --help failed: {proc.stderr}"
     assert "--moe-int4" in proc.stdout and "gs=32" in proc.stdout
+    assert "--peft-lora" in proc.stdout and "--no-peft-lora" in proc.stdout
+
+
+def test_merge_peft_lora_and_resume_validation(tmp_path):
+    """PEFT LoRA merging matches exact FP32 math on float Linear, wraps quantized Linear,
+    and rejects unsupported options, missing keys, and resume mismatches before model load."""
+    import importlib.util
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    import torch.nn.functional as F
+    from safetensors.torch import save_file
+
+    from transformers import AutoModelForImageTextToText, Qwen3_5Config, Qwen3_5TextConfig
+
+    from ark_gdn.distill import (
+        _FrozenLoraLinear,
+        convert_hf_to_block_exit_adapter,
+        export_side_adapter,
+        merge_peft_lora_into_hf_model,
+    )
+
+    def _make_tiny_qwen35_dense():
+        tcfg = Qwen3_5TextConfig(
+            vocab_size=96,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_conv_kernel_dim=4,
+            layer_types=["linear_attention", "full_attention"],
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 10_000_000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [2, 1, 1],
+            },
+            tie_word_embeddings=False,
+        )
+        vcfg = {"depth": 1, "hidden_size": 32, "intermediate_size": 64, "num_heads": 2, "out_hidden_size": 64}
+        m = AutoModelForImageTextToText.from_config(
+            Qwen3_5Config(text_config=tcfg.to_dict(), vision_config=vcfg)
+        ).eval()
+        with torch.no_grad():
+            for mod in m.modules():
+                if type(mod).__name__ == "Qwen3_5RMSNorm":
+                    mod.weight.normal_(0.0, 0.1)
+        return m
+
+    torch.manual_seed(17)
+    hf_base = _make_tiny_qwen35_dense()
+    hf_ref = _make_tiny_qwen35_dense()
+    hf_ref.load_state_dict(hf_base.state_dict())
+
+    # Build a PEFT LoRA covering both full-attn q_proj (r=4, alpha=8, default) and mlp down_proj (r=8, alpha=16 via patterns)
+    # placed under vllm/ subdir to also verify subdirectory discovery and base_model.model. stripping.
+    lora_dir = tmp_path / "tiny_lora"
+    (lora_dir / "vllm").mkdir(parents=True)
+    q_a = torch.randn(4, 64) * 0.05
+    q_b = torch.randn(256, 4) * 0.05  # attn_output_gate -> q_proj out_features = 2 * 4 * 32 = 256
+    dn_a = torch.randn(8, 128) * 0.05
+    dn_b = torch.randn(64, 8) * 0.05
+    lora_cfg = {
+        "peft_type": "LORA",
+        "r": 4,
+        "lora_alpha": 8,
+        "use_rslora": True,
+        "rank_pattern": {"down_proj": 8},
+        "alpha_pattern": {"layers.1.mlp.down_proj": 16},
+        "use_dora": False,
+        "fan_in_fan_out": False,
+        "lora_bias": False,
+    }
+    (lora_dir / "vllm" / "adapter_config.json").write_text(json.dumps(lora_cfg))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+            "base_model.model.model.language_model.layers.1.mlp.down_proj.lora_A.default.weight": dn_a,
+            "base_model.model.model.language_model.layers.1.mlp.down_proj.lora_B.default.weight": dn_b,
+        },
+        str(lora_dir / "vllm" / "adapter_model.safetensors"),
+    )
+
+    n_merged, n_wrapped = merge_peft_lora_into_hf_model(hf_base, lora_dir)
+    assert (n_merged, n_wrapped) == (2, 0)
+
+    # Verify exact mathematical equivalence on q_proj and down_proj + end-to-end forward
+    x = torch.randn(2, 16, 64)
+    q_ref = hf_ref.model.language_model.layers[1].self_attn.q_proj(x) + (
+        F.linear(F.linear(x, q_a), q_b) * (8.0 / math.sqrt(4.0))
+    )
+    q_got = hf_base.model.language_model.layers[1].self_attn.q_proj(x)
+    assert (q_got - q_ref).abs().max().item() < 1e-5
+
+    xm = torch.randn(2, 16, 128)
+    dn_ref = hf_ref.model.language_model.layers[1].mlp.down_proj(xm) + (
+        F.linear(F.linear(xm, dn_a), dn_b) * (16.0 / math.sqrt(8.0))
+    )
+    dn_got = hf_base.model.language_model.layers[1].mlp.down_proj(xm)
+    assert (dn_got - dn_ref).abs().max().item() < 1e-5
+
+    # Export records peft_lora metadata cleanly + Step-0 all_kv parity on dense Qwen3.5 VLM
+    student = convert_hf_to_block_exit_adapter(
+        hf_base, sink_tokens=4, local_window=24, block_span=8, share_backbone=True
+    ).eval()
+    ids = torch.randint(0, 96, (1, 32))
+    with torch.no_grad():
+        t_logits = hf_base(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+    assert (t_logits - s_logits).abs().max().item() < 1e-4
+    out_ad = export_side_adapter(
+        student, tmp_path / "exported", weight_dtype=torch.float32, base_model_id="tiny/model", peft_lora=str(lora_dir)
+    )
+    ad_meta = json.loads((out_ad / "adapter_config.json").read_text())
+    assert ad_meta["peft_lora"] == str(lora_dir)
+
+    # Quantized-weight wrapper path (_FrozenLoraLinear) + convert_hf_to_block_exit_adapter compatibility
+    hf_q = _make_tiny_qwen35_dense()
+    hf_q.load_state_dict(hf_ref.state_dict())
+    # Tag q_proj weight with a dummy quant_state attribute to exercise the 4-bit wrapper branch
+    hf_q.model.language_model.layers[1].self_attn.q_proj.weight.quant_state = object()
+    n_m2, n_w2 = merge_peft_lora_into_hf_model(hf_q, lora_dir, compute_dtype=torch.float32)
+    assert (n_m2, n_w2) == (1, 1)
+    assert isinstance(hf_q.model.language_model.layers[1].self_attn.q_proj, _FrozenLoraLinear)
+    assert (hf_q.model.language_model.layers[1].self_attn.q_proj(x) - q_ref).abs().max().item() < 1e-5
+    student_q = convert_hf_to_block_exit_adapter(
+        hf_q, sink_tokens=4, local_window=24, block_span=8, share_backbone=True
+    ).eval()
+    with torch.no_grad():
+        diff_q = (student(ids, force_routing="all_kv") - student_q(ids, force_routing="all_kv")).abs().max().item()
+    assert diff_q < 1e-5
+
+    # Strict validation failures: unsupported flag, missing module, orphan key, unexpected key
+    bad_dora = tmp_path / "bad_dora"
+    bad_dora.mkdir()
+    (bad_dora / "adapter_config.json").write_text(json.dumps({**lora_cfg, "use_dora": True}))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(bad_dora / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="use_dora"):
+        merge_peft_lora_into_hf_model(hf_ref, bad_dora)
+
+    bad_missing = tmp_path / "bad_missing"
+    bad_missing.mkdir()
+    (bad_missing / "adapter_config.json").write_text(json.dumps(lora_cfg))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.99.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.99.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(bad_missing / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="target module not found"):
+        merge_peft_lora_into_hf_model(hf_ref, bad_missing)
+
+    bad_orphan = tmp_path / "bad_orphan"
+    bad_orphan.mkdir()
+    (bad_orphan / "adapter_config.json").write_text(json.dumps(lora_cfg))
+    save_file(
+        {"base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a},
+        str(bad_orphan / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="Incomplete PEFT LoRA pair"):
+        merge_peft_lora_into_hf_model(hf_ref, bad_orphan)
+
+    bad_extra = tmp_path / "bad_extra"
+    bad_extra.mkdir()
+    (bad_extra / "adapter_config.json").write_text(json.dumps(lora_cfg))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_magnitude_vector": torch.ones(256),
+        },
+        str(bad_extra / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="Unexpected tensor key"):
+        merge_peft_lora_into_hf_model(hf_ref, bad_extra)
+
+    # CLI pre-load resume validation for peft_lora mismatch (both saved-with-LoRA and legacy no-LoRA)
+    repo = Path(__file__).resolve().parents[1]
+    script_path = repo / "scripts" / "distill_side_adapter.py"
+    spec = importlib.util.spec_from_file_location("distill_side_adapter_lora_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    saved_lora = {
+        "teacher_model": "Qwen/Qwen3.8-27B",
+        "stage": "stage1",
+        "stage1_step": 50,
+        "stage3_step": 0,
+        "seq_len": 1024,
+        "stage3_seq_len": 4096,
+        "niah_mix_prob": 0.15,
+        "kv_budget": 0.15,
+        "batch_size": 1,
+        "grad_accum": 4,
+        "load_in_4bit": False,
+        "moe_int4": False,
+        "peft_lora": "CanadaApollo6/Qwen3.8-27B-pi-adapted",
+    }
+    with pytest.raises(ValueError, match="peft_lora mismatch"):
+        mod._validate_resume_state(
+            saved_lora,
+            model_id="Qwen/Qwen3.8-27B",
+            seq_len=1024,
+            stage3_seq_len=4096,
+            niah_mix_prob=0.15,
+            kv_budget=0.15,
+            batch_size=1,
+            grad_accum=4,
+            load_in_4bit=False,
+            moe_int4=False,
+            peft_lora=None,
+        )
+    # Legacy checkpoint (no peft_lora key) rejects non-None peft_lora
+    legacy_no_lora = {k: v for k, v in saved_lora.items() if k != "peft_lora"}
+    with pytest.raises(ValueError, match="peft_lora mismatch"):
+        mod._validate_resume_state(
+            legacy_no_lora,
+            model_id="Qwen/Qwen3.8-27B",
+            seq_len=1024,
+            stage3_seq_len=4096,
+            niah_mix_prob=0.15,
+            kv_budget=0.15,
+            batch_size=1,
+            grad_accum=4,
+            load_in_4bit=False,
+            moe_int4=False,
+            peft_lora="CanadaApollo6/Qwen3.8-27B-pi-adapted",
+        )
+    # Pre-load CLI check rejects mismatch before loading tokenizer/teacher
+    r_dir = tmp_path / "lora_resume_cli"
+    r_dir.mkdir()
+    (r_dir / "train_state.json").write_text(json.dumps(saved_lora))
+    proc_cli = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--resume",
+            "--out-dir",
+            str(r_dir),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cli.returncode != 0
+    assert "peft_lora mismatch" in proc_cli.stderr
+    assert "Loading frozen teacher" not in proc_cli.stdout
+
+    # --- Regression tests for S1-S6 ---
+    from ark_gdn.distill import resolve_peft_lora_identity
+
+    # S1: PEFT first-match regex order + ^lm_head|q_proj + matching original (unremapped) adapter name
+    s1_model = _make_tiny_qwen35_dense()
+    s1_ref = _make_tiny_qwen35_dense()
+    s1_ref.load_state_dict(s1_model.state_dict())
+    s1_dir = tmp_path / "s1_regex_lora"
+    s1_dir.mkdir()
+    q_a2 = torch.randn(2, 64) * 0.05
+    q_b2 = torch.randn(256, 2) * 0.05
+    dn_a2 = torch.randn(2, 128) * 0.05
+    dn_b2 = torch.randn(64, 2) * 0.05
+    (s1_dir / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "r": 2,
+                "lora_alpha": 2,
+                "use_rslora": False,
+                "alpha_pattern": {
+                    r"^lm_head|q_proj": 8,
+                    "self_attn.q_proj": 16,
+                    r"model\.language_model\.layers\.1\.mlp\.down_proj": 10,
+                },
+            }
+        )
+    )
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a2,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b2,
+            # Adapter uses model.layers.* (remapped to model.language_model.layers.* on VLM): pattern on
+            # remapped name must NOT match the adapter's original module name!
+            "base_model.model.model.layers.1.mlp.down_proj.lora_A.weight": dn_a2,
+            "base_model.model.model.layers.1.mlp.down_proj.lora_B.weight": dn_b2,
+        },
+        str(s1_dir / "adapter_model.safetensors"),
+    )
+    assert merge_peft_lora_into_hf_model(s1_model, s1_dir) == (2, 0)
+    # First pattern ("^lm_head|q_proj": 8 -> scale 4.0) wins over later ("self_attn.q_proj": 16 -> scale 8.0)
+    q_s1_ref = s1_ref.model.language_model.layers[1].self_attn.q_proj(x) + F.linear(F.linear(x, q_a2), q_b2) * 4.0
+    assert (s1_model.model.language_model.layers[1].self_attn.q_proj(x) - q_s1_ref).abs().max().item() < 1e-5
+    # Adapter original name `model.layers.1.mlp.down_proj` does NOT match `model.language_model...`, so base alpha=2 (scale 1.0) applies
+    dn_s1_ref = s1_ref.model.language_model.layers[1].mlp.down_proj(xm) + F.linear(F.linear(xm, dn_a2), dn_b2) * 1.0
+    assert (s1_model.model.language_model.layers[1].mlp.down_proj(xm) - dn_s1_ref).abs().max().item() < 1e-5
+
+    # S2: Merging an lm_head LoRA onto a tied model unties lm_head without mutating embed_tokens
+    from transformers import AutoModelForCausalLM, Qwen2Config
+
+    tied_cfg = Qwen2Config(
+        vocab_size=96,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    tied_m = AutoModelForCausalLM.from_config(tied_cfg).eval()
+    tied_ref = AutoModelForCausalLM.from_config(tied_cfg).eval()
+    tied_ref.load_state_dict(tied_m.state_dict())
+    assert tied_m.lm_head.weight.untyped_storage().data_ptr() == tied_m.model.embed_tokens.weight.untyped_storage().data_ptr()
+    emb_before = tied_m.model.embed_tokens.weight.detach().clone()
+    lm_a = torch.randn(4, 64) * 0.1
+    lm_b = torch.randn(96, 4) * 0.1
+    s2_dir = tmp_path / "s2_tied_lora"
+    s2_dir.mkdir()
+    (s2_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+    save_file(
+        {
+            "base_model.model.lm_head.lora_A.weight": lm_a,
+            "base_model.model.lm_head.lora_B.weight": lm_b,
+        },
+        str(s2_dir / "adapter_model.safetensors"),
+    )
+    assert merge_peft_lora_into_hf_model(tied_m, s2_dir) == (1, 0)
+    assert torch.equal(tied_m.model.embed_tokens.weight, emb_before)
+    assert tied_m.lm_head.weight.untyped_storage().data_ptr() != tied_m.model.embed_tokens.weight.untyped_storage().data_ptr()
+    with torch.no_grad():
+        h_ref = tied_ref.model(ids).last_hidden_state
+        logits_expected = tied_ref.lm_head(h_ref) + F.linear(F.linear(h_ref, lm_a), lm_b) * 2.0
+        logits_got = tied_m(ids).logits
+    assert (logits_got - logits_expected).abs().max().item() < 1e-4
+    # Even share_backbone=False preserves the untied lm_head delta
+    tied_student = convert_hf_to_block_exit_adapter(
+        tied_m, sink_tokens=4, local_window=24, block_span=8, share_backbone=False
+    ).eval()
+    assert tied_student.config.tie_word_embeddings is False
+    with torch.no_grad():
+        assert (tied_student(ids, force_routing="all_kv") - logits_expected).abs().max().item() < 1e-4
+
+    # S3: Reject non-null alora_invocation_tokens before merging
+    s3_dir = tmp_path / "s3_alora"
+    s3_dir.mkdir()
+    (s3_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8, "alora_invocation_tokens": [31]})
+    )
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(s3_dir / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="alora_invocation_tokens"):
+        merge_peft_lora_into_hf_model(hf_ref, s3_dir)
+
+    # S4 & S5: Cross-check adapter_config.json vs train_state.json + canonical path & SHA-256 identity
+    id_a = resolve_peft_lora_identity(lora_dir)
+    id_b = resolve_peft_lora_identity(s1_dir)
+    assert id_a["source"] == str((lora_dir / "vllm").resolve())
+    assert id_a["sha256"] != id_b["sha256"]
+
+    # S4: Simulate interruption after run B overwrote adapter_config.json before updating run A's train_state.json
+    s4_dir = tmp_path / "s4_desync"
+    s4_dir.mkdir()
+    (s4_dir / "train_state.json").write_text(
+        json.dumps({**saved_lora, "peft_lora": id_a["source"], "peft_lora_sha256": id_a["sha256"]})
+    )
+    (s4_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_lora": id_b["source"], "peft_lora_sha256": id_b["sha256"]})
+    )
+    proc_s4 = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--peft-lora",
+            str(lora_dir),
+            "--resume",
+            "--out-dir",
+            str(s4_dir),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_s4.returncode != 0
+    assert "adapter_config peft_lora mismatch" in proc_s4.stderr
+    assert "Loading frozen teacher" not in proc_s4.stdout
+
+    # S5: Relative path from a different CWD and in-place weight modification are both caught before model load
+    s5_dir = tmp_path / "s5_mutated"
+    s5_dir.mkdir()
+    mut_lora = tmp_path / "mut_lora"
+    mut_lora.mkdir()
+    (mut_lora / "adapter_config.json").write_text(json.dumps(lora_cfg))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(mut_lora / "adapter_model.safetensors"),
+    )
+    mut_id = resolve_peft_lora_identity(mut_lora)
+    (s5_dir / "train_state.json").write_text(
+        json.dumps({**saved_lora, "peft_lora": mut_id["source"], "peft_lora_sha256": mut_id["sha256"]})
+    )
+    (s5_dir / "adapter_config.json").write_text(
+        json.dumps({"peft_lora": mut_id["source"], "peft_lora_sha256": mut_id["sha256"]})
+    )
+    # Replace weights in place -> sha256 changes -> resume must fail before loading teacher
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a * 2.0,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(mut_lora / "adapter_model.safetensors"),
+    )
+    proc_s5 = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--peft-lora",
+            str(mut_lora),
+            "--resume",
+            "--out-dir",
+            str(s5_dir),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_s5.returncode != 0
+    assert "peft_lora_sha256 mismatch" in proc_s5.stderr
+    assert "Loading frozen teacher" not in proc_s5.stdout
+
+    # S6: eval_long_context.py rejects blank --peft-lora overrides and in-place digest drift
+    eval_script = repo / "scripts" / "eval_long_context.py"
+    eval_ad = tmp_path / "eval_ad_s6"
+    eval_ad.mkdir()
+    (eval_ad / "adapter_config.json").write_text(
+        json.dumps({"base_model_id": "Qwen/Qwen3.8-27B", "peft_lora": mut_id["source"], "peft_lora_sha256": mut_id["sha256"]})
+    )
+    for blank in ("", "   "):
+        proc_s6 = subprocess.run(
+            [sys.executable, str(eval_script), "--adapter-dir", str(eval_ad), "--peft-lora", blank],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_s6.returncode != 0
+        assert "cannot be blank" in proc_s6.stderr
+    proc_s6_sha = subprocess.run(
+        [sys.executable, str(eval_script), "--adapter-dir", str(eval_ad)],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_s6_sha.returncode != 0
+    assert "peft_lora_sha256 mismatch" in proc_s6_sha.stderr
+
+    # --- R2 regression tests: S3 (pissa/olora), S4 (one-sided digest), S5 (mid-load TOCTOU), R2-1 (symlink snapshot), R2-2 (atomic failure) ---
+    # S3: Reject base-mutating initializers like pissa and olora
+    for bad_init in ("pissa", "pissa_niter_4", "olora"):
+        bad_init_dir = tmp_path / f"s3_{bad_init}"
+        bad_init_dir.mkdir()
+        (bad_init_dir / "adapter_config.json").write_text(
+            json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8, "init_lora_weights": bad_init})
+        )
+        save_file(
+            {
+                "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+                "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+            },
+            str(bad_init_dir / "adapter_model.safetensors"),
+        )
+        with pytest.raises(ValueError, match="init_lora_weights"):
+            merge_peft_lora_into_hf_model(hf_ref, bad_init_dir)
+
+    # S4: Reject one-sided missing digest in adapter_config.json
+    s4_onesided = tmp_path / "s4_onesided"
+    s4_onesided.mkdir()
+    (s4_onesided / "train_state.json").write_text(
+        json.dumps({**saved_lora, "peft_lora": id_a["source"], "peft_lora_sha256": id_a["sha256"]})
+    )
+    (s4_onesided / "adapter_config.json").write_text(json.dumps({"peft_lora": id_a["source"]}))
+    proc_s4_one = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--peft-lora",
+            str(lora_dir),
+            "--resume",
+            "--out-dir",
+            str(s4_onesided),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_s4_one.returncode != 0
+    assert "adapter_config peft_lora_sha256 mismatch" in proc_s4_one.stderr
+    assert "Loading frozen teacher" not in proc_s4_one.stdout
+
+    # S5: Mid-load local weight replacement is caught by expected_sha256 inside merge_peft_lora_into_hf_model
+    with pytest.raises(ValueError, match="content changed before merge"):
+        merge_peft_lora_into_hf_model(hf_ref, mut_lora, expected_sha256=mut_id["sha256"])
+
+    # R2-1: Symlinked HF cache snapshot dir records snapshot dir (NOT blobs/) and round-trips cleanly
+    blobs_dir = tmp_path / "hf_cache" / "blobs"
+    snap_dir = tmp_path / "hf_cache" / "snapshots" / ("a" * 40)
+    blobs_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+    (blobs_dir / "cfg_blob").write_text(json.dumps(lora_cfg))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(blobs_dir / "weights_blob"),
+    )
+    (snap_dir / "adapter_config.json").symlink_to(blobs_dir / "cfg_blob")
+    (snap_dir / "adapter_model.safetensors").symlink_to(blobs_dir / "weights_blob")
+    snap_id = resolve_peft_lora_identity(snap_dir)
+    assert snap_id["source"] == str(snap_dir.resolve())
+    assert "blobs" not in snap_id["source"]
+    snap_m = _make_tiny_qwen35_dense()
+    assert merge_peft_lora_into_hf_model(snap_m, snap_id["source"], expected_sha256=snap_id["sha256"]) == (1, 0)
+
+    # R2-2: Atomic validation: a missing second target leaves a tied first target untouched and still tied
+    tied_atomic = AutoModelForCausalLM.from_config(tied_cfg).eval()
+    tied_atomic_w_before = tied_atomic.lm_head.weight.detach().clone()
+    tied_ptr_before = tied_atomic.lm_head.weight.untyped_storage().data_ptr()
+    bad_atomic = tmp_path / "r2_2_atomic"
+    bad_atomic.mkdir()
+    (bad_atomic / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+    save_file(
+        {
+            "base_model.model.lm_head.lora_A.weight": lm_a.clone(),
+            "base_model.model.lm_head.lora_B.weight": lm_b.clone(),
+            "base_model.model.model.layers.99.self_attn.q_proj.lora_A.weight": lm_a.clone(),
+            "base_model.model.model.layers.99.self_attn.q_proj.lora_B.weight": lm_b.clone(),
+        },
+        str(bad_atomic / "adapter_model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="target module not found"):
+        merge_peft_lora_into_hf_model(tied_atomic, bad_atomic)
+    assert torch.equal(tied_atomic.lm_head.weight, tied_atomic_w_before)
+    assert tied_atomic.lm_head.weight.untyped_storage().data_ptr() == tied_ptr_before
+    assert (
+        tied_atomic.lm_head.weight.untyped_storage().data_ptr()
+        == tied_atomic.model.embed_tokens.weight.untyped_storage().data_ptr()
+    )
+
+    # --- R3 regression tests: S4 (missing adapter_config.json), S5 (symbolic revision='main' branch move), R3-1 (OOM during apply) ---
+    # S4: Missing adapter_config.json with matching peft_lora in train_state must fail before teacher load
+    s4_missing_cfg = tmp_path / "s4_missing_cfg"
+    s4_missing_cfg.mkdir()
+    (s4_missing_cfg / "train_state.json").write_text(
+        json.dumps({**saved_lora, "peft_lora": id_a["source"], "peft_lora_sha256": id_a["sha256"]})
+    )
+    proc_s4_miss = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--model",
+            "Qwen/Qwen3.8-27B",
+            "--seq-len",
+            "1024",
+            "--stage3-seq-len",
+            "4096",
+            "--niah-mix-prob",
+            "0.15",
+            "--kv-budget",
+            "0.15",
+            "--batch-size",
+            "1",
+            "--grad-accum",
+            "4",
+            "--peft-lora",
+            str(lora_dir),
+            "--resume",
+            "--out-dir",
+            str(s4_missing_cfg),
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_s4_miss.returncode != 0
+    assert "adapter_config missing" in proc_s4_miss.stderr
+    assert "Loading frozen teacher" not in proc_s4_miss.stdout
+
+    # S5: Explicit symbolic revision="main" resolves to commit SHA and pins weights download even if branch moves
+    from unittest.mock import patch
+
+    sha_a = "1" * 40
+    sha_b = "2" * 40
+    snap_a = tmp_path / "hub_sim" / "snapshots" / sha_a
+    snap_b = tmp_path / "hub_sim" / "snapshots" / sha_b
+    snap_a.mkdir(parents=True)
+    snap_b.mkdir(parents=True)
+    (snap_a / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(snap_a / "adapter_model.safetensors"),
+    )
+    (snap_b / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8}))
+    save_file(
+        {
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_A.weight": q_a * 3.0,
+            "base_model.model.model.language_model.layers.1.self_attn.q_proj.lora_B.weight": q_b,
+        },
+        str(snap_b / "adapter_model.safetensors"),
+    )
+    branch_head = [sha_a]
+    dl_revs: list[str | None] = []
+
+    def _fake_hf_dl(repo_id, filename, **kw):
+        rev = kw.get("revision")
+        dl_revs.append(rev)
+        if rev == sha_a:
+            return str(snap_a / filename)
+        if rev == sha_b:
+            return str(snap_b / filename)
+        # Symbolic branch ("main"): simulate branch moving from sha_a -> sha_b right after first fetch!
+        cur = branch_head[0]
+        branch_head[0] = sha_b
+        return str((snap_a if cur == sha_a else snap_b) / filename)
+
+    with (
+        patch("huggingface_hub.HfApi.model_info", side_effect=RuntimeError("offline")),
+        patch("huggingface_hub.hf_hub_download", side_effect=_fake_hf_dl),
+    ):
+        hub_id = resolve_peft_lora_identity("fake-org/fake-lora", revision="main")
+    assert hub_id["revision"] == sha_a
+    assert dl_revs == ["main", sha_a]
+    assert hub_id["sha256"] == resolve_peft_lora_identity(snap_a)["sha256"]
+
+    # R3-1: Allocation failure during staging leaves every target module untouched and retryable
+    oom_m = _make_tiny_qwen35_dense()
+    oom_m.load_state_dict(hf_ref.state_dict())
+    q_before = oom_m.model.language_model.layers[1].self_attn.q_proj.weight.detach().clone()
+    dn_before = oom_m.model.language_model.layers[1].mlp.down_proj.weight.detach().clone()
+    real_empty = torch.empty
+    empty_calls = [0]
+
+    def _oom_on_second_empty(*args, **kwargs):
+        empty_calls[0] += 1
+        if empty_calls[0] == 2:
+            raise MemoryError("simulated OOM on second scratch allocation")
+        return real_empty(*args, **kwargs)
+
+    with patch("torch.empty", side_effect=_oom_on_second_empty):
+        with pytest.raises(MemoryError, match="simulated OOM"):
+            merge_peft_lora_into_hf_model(oom_m, lora_dir)
+    assert torch.equal(oom_m.model.language_model.layers[1].self_attn.q_proj.weight, q_before)
+    assert torch.equal(oom_m.model.language_model.layers[1].mlp.down_proj.weight, dn_before)
+    # Clean retry on the exact same model produces the exact merged weights
+    assert merge_peft_lora_into_hf_model(oom_m, lora_dir) == (2, 0)
+    assert (oom_m.model.language_model.layers[1].self_attn.q_proj(x) - q_ref).abs().max().item() < 1e-5
+    assert (oom_m.model.language_model.layers[1].mlp.down_proj(xm) - dn_ref).abs().max().item() < 1e-5
+
+    # R3-1 (mixed wrap + dense addmm_ OOM): failure during addmm_ must NOT leave an earlier quantized target wrapped
+    oom_mix = _make_tiny_qwen35_dense()
+    oom_mix.load_state_dict(hf_ref.state_dict())
+    oom_mix.model.language_model.layers[1].mlp.down_proj.weight.quant_state = object()
+    q_mix_before = oom_mix.model.language_model.layers[1].self_attn.q_proj.weight.detach().clone()
+    with patch.object(torch.Tensor, "addmm_", side_effect=torch.OutOfMemoryError("simulated cuBLAS workspace OOM")):
+        with pytest.raises(torch.OutOfMemoryError, match="simulated cuBLAS workspace OOM"):
+            merge_peft_lora_into_hf_model(oom_mix, lora_dir, compute_dtype=torch.float32)
+    assert not isinstance(oom_mix.model.language_model.layers[1].mlp.down_proj, _FrozenLoraLinear)
+    assert torch.equal(oom_mix.model.language_model.layers[1].self_attn.q_proj.weight, q_mix_before)
+    assert merge_peft_lora_into_hf_model(oom_mix, lora_dir, compute_dtype=torch.float32) == (1, 1)
+    assert (oom_mix.model.language_model.layers[1].self_attn.q_proj(x) - q_ref).abs().max().item() < 1e-5
+    assert (oom_mix.model.language_model.layers[1].mlp.down_proj(xm) - dn_ref).abs().max().item() < 1e-5
+
+    # R3-1 & R6-2 (noncontiguous CUDA second target): q_proj sorts after down_proj, so OOM on q_proj staging
+    # proves down_proj was not prematurely published; clean retry keeps q_proj noncontiguous.
+    if torch.cuda.is_available():
+        nc_m = _make_tiny_qwen35_dense().to(device="cuda", dtype=torch.bfloat16)
+        w_q = nc_m.model.language_model.layers[1].self_attn.q_proj.weight
+        nc_m.model.language_model.layers[1].self_attn.q_proj.weight = torch.nn.Parameter(
+            w_q.data.t().contiguous().t(), requires_grad=False
+        )
+        assert not nc_m.model.language_model.layers[1].self_attn.q_proj.weight.is_contiguous()
+        q_nc_before = nc_m.model.language_model.layers[1].self_attn.q_proj.weight.detach().clone()
+        dn_nc_before = nc_m.model.language_model.layers[1].mlp.down_proj.weight.detach().clone()
+        orig_to = torch.Tensor.to
+        def _oom_on_gpu_stage(self, *args, **kwargs):
+            dev_arg = kwargs.get("device")
+            if isinstance(dev_arg, torch.device) and dev_arg.type == "cuda" and kwargs.get("copy"):
+                raise torch.OutOfMemoryError("simulated GPU noncontiguous staging OOM")
+            return orig_to(self, *args, **kwargs)
+        with patch.object(torch.Tensor, "to", _oom_on_gpu_stage):
+            with pytest.raises(torch.OutOfMemoryError, match="noncontiguous staging OOM"):
+                merge_peft_lora_into_hf_model(nc_m, lora_dir)
+        assert torch.equal(nc_m.model.language_model.layers[1].self_attn.q_proj.weight, q_nc_before)
+        assert torch.equal(nc_m.model.language_model.layers[1].mlp.down_proj.weight, dn_nc_before)
+        assert merge_peft_lora_into_hf_model(nc_m, lora_dir) == (2, 0)
+        assert not nc_m.model.language_model.layers[1].self_attn.q_proj.weight.is_contiguous()
+
+    # R6-1: Internally overlapping weights (expanded stride (0, 1) and unfolded stride (1, 1)) get independent
+    # contiguous replacements with exact merged values and never crash or corrupt.
+    for kind in ("expanded", "unfolded"):
+        ov_m = _make_tiny_qwen35_dense()
+        if kind == "expanded":
+            base_row = torch.randn(1, 64)
+            w_ov = base_row.expand(256, 64)
+            assert w_ov.stride() == (0, 1)
+        else:
+            base_1d = torch.randn(256 + 64 - 1)
+            w_ov = base_1d.unfold(0, 64, 1)
+            assert w_ov.stride() == (1, 1) and w_ov.shape == (256, 64)
+        expected_q_w = w_ov.clone() + (q_b @ q_a) * (8.0 / math.sqrt(4.0))
+        ov_m.model.language_model.layers[1].self_attn.q_proj.weight = torch.nn.Parameter(w_ov, requires_grad=False)
+        assert merge_peft_lora_into_hf_model(ov_m, lora_dir) == (2, 0)
+        got_w = ov_m.model.language_model.layers[1].self_attn.q_proj.weight
+        assert got_w.is_contiguous()
+        assert (got_w - expected_q_w).abs().max().item() < 1e-5
