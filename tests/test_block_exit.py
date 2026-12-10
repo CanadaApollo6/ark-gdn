@@ -882,5 +882,294 @@ def test_stage1_router_zscore_centered_bce_converges() -> None:
             x = blk(x, rotary=m.rotary, force_routing="all_kv")
 
 
+def test_qwen35_moe_hybrid_step0_parity_streaming_and_pipeline(tmp_path) -> None:
+    """Qwen3.5 MoE / Ornith (3:1 native GDN + gated partial-RoPE full attn, +1 RMSNorm, MoE) parity & pipeline."""
+    from transformers import AutoModelForImageTextToText
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig
+
+    torch.manual_seed(71)
+    tcfg = Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_experts=4,
+        num_experts_per_tok=2,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10_000_000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+        },
+        tie_word_embeddings=False,
+    )
+    vcfg = {"depth": 1, "hidden_size": 32, "intermediate_size": 64, "num_heads": 2, "out_hidden_size": 64}
+    hf_teacher = AutoModelForImageTextToText.from_config(
+        Qwen3_5MoeConfig(text_config=tcfg.to_dict(), vision_config=vcfg)
+    ).to(DEVICE).eval()
+    # Perturb zero-centered Qwen3_5MoeRMSNorm weights away from 0 so 1.0 + weight is genuinely exercised
+    with torch.no_grad():
+        for mod in hf_teacher.modules():
+            if type(mod).__name__ == "Qwen3_5MoeRMSNorm":
+                mod.weight.normal_(0.0, 0.1)
+
+    teacher_snapshot = {k: v.detach().clone() for k, v in hf_teacher.named_parameters()}
+
+    student = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+    )
+    student.eval()
+
+    assert student.config.rotary_dim == 8
+    assert student.config.attn_output_gate is True
+    assert student.config.layer_types == ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+    assert sum(1 for blk in student.layers if blk.mixer.is_native_recurrent) == 3
+    assert sum(1 for blk in student.layers if blk.mixer.is_adapted) == 1
+
+    # Only layer 3 (full_attention) carries trainable/exported side-adapter params; zero native GDN A_log/dt_bias leak
+    ad_keys = student.adapter_state_dict()
+    assert ad_keys and all(k.startswith("layers.3.mixer.") for k in ad_keys)
+    trainable_names = [n for n, p in student.named_parameters() if p.requires_grad]
+    assert trainable_names and all(n.startswith("layers.3.mixer.") for n in trainable_names)
+    assert not any("native_recurrent" in n for n in trainable_names)
+
+    # 1. Step-0 exact all_kv parity vs untouched HF Qwen3_5MoeForConditionalGeneration
+    ids = torch.randint(0, 256, (1, 64), device=DEVICE)
+    with torch.no_grad():
+        t_logits = hf_teacher(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+        s_last = student(ids, force_routing="all_kv", last_only=True)
+    max_diff = (t_logits - s_logits).abs().max().item()
+    assert max_diff < 1e-4, f"Qwen3.5 MoE step-0 all_kv parity mismatch: max_diff={max_diff:.2e}"
+    assert s_last.shape == (1, 1, 256) and torch.allclose(s_last, s_logits[:, -1:, :], atol=1e-6)
+
+    # 2. Exact FP32 prefill == autoregressive decode streaming parity across native GDN + Block-Exit eviction
+    prompt_len = 48
+    with torch.no_grad():
+        full_logits = student(ids, routing_policy="threshold", force_routing="learned")
+        cache = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        assert cache.hf_cache is not None
+        pre_logits = student(ids[:, :prompt_len], cache=cache, routing_policy="threshold", force_routing="learned")
+        dec_steps = [pre_logits]
+        for t in range(prompt_len, ids.shape[1]):
+            dec_steps.append(student(ids[:, t : t + 1], cache=cache, routing_policy="threshold", force_routing="learned"))
+        stream_logits = torch.cat(dec_steps, dim=1)
+    parity_diff = (full_logits - stream_logits).abs().max().item()
+    # HF's own fla Triton chunked-vs-recurrent linear_attention has ~1e-4 TF32 drift on CUDA
+    assert parity_diff < 5e-4, f"Qwen3.5 MoE prefill vs decode parity mismatch: max_diff={parity_diff:.2e}"
+
+    # Verify the adapted full_attention layer (layer 3) itself has strict < 1e-4 prefill == decode parity
+    h3 = torch.randn(1, 64, 64, device=DEVICE, dtype=torch.float32)
+    with torch.no_grad():
+        c3 = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        o_full = student.layers[3].mixer(h3, rotary=student.rotary, routing_policy="threshold", force_routing="learned")
+        o_pre = student.layers[3].mixer(
+            h3[:, :prompt_len], rotary=student.rotary, cache=c3, routing_policy="threshold", force_routing="learned"
+        )
+        c3.seq_len = prompt_len
+        o_dec = [o_pre]
+        for t in range(prompt_len, 64):
+            o_dec.append(
+                student.layers[3].mixer(
+                    h3[:, t : t + 1], rotary=student.rotary, cache=c3, routing_policy="threshold", force_routing="learned"
+                )
+            )
+            c3.seq_len += 1
+        o_stream = torch.cat(o_dec, dim=1)
+    l3_diff = (o_full - o_stream).abs().max().item()
+    assert l3_diff < 1e-4, f"Adapted Qwen3.5 full_attention layer prefill vs decode mismatch: max_diff={l3_diff:.2e}"
+
+    stats = cache.memory_stats()
+    assert stats["seq_len"] == 64.0
+    assert stats["native_recurrent_state_mib"] > 0.0
+    assert stats["dense_kv_mib"] > 0.0
+    assert stats["total_allocated_mib"] > 0.0
+
+    # 3. Full Stage 1 -> Stage 3 (with gradient checkpointing) -> Calibrate -> Export/Reload
+    batches = [torch.randint(0, 256, (1, 64), device=DEVICE) for _ in range(4)]
+    m1 = stage1_block_exit_transfer(student, batches, lr=2e-3, max_steps=2)
+    assert math.isfinite(m1.end_loss)
+
+    student.set_gradient_checkpointing(True)
+    m3 = stage3_block_exit_kl_recovery(student, batches, teacher=None, lr=1e-3, max_steps=2, grad_accum=1)
+    student.set_gradient_checkpointing(False)
+    assert math.isfinite(m3.end_loss)
+
+    realized = calibrate_block_exit_thresholds(student, batches[:2], target_global_kv_budget=0.25)
+    assert 0.0 <= realized <= 1.0
+
+    # 4. Frozen backbone (including all 3 native GDN layers and MoE experts) stays 100% bit-identical
+    for k, orig in teacher_snapshot.items():
+        cur = dict(hf_teacher.named_parameters())[k]
+        assert torch.equal(orig, cur), f"Frozen Qwen3.5 MoE backbone parameter mutated: {k}"
+
+    # 5. Export (v2) + reload parity + mismatch guard
+    ad_dir = export_side_adapter(student, tmp_path / "qwen35_moe_ad", weight_dtype=torch.float32)
+    meta = json.loads((ad_dir / "adapter_config.json").read_text())
+    assert meta["m3tis_adapter_version"] == 2
+    assert meta["rotary_dim"] == 8
+    assert meta["attn_output_gate"] is True
+    assert meta["layer_types"] == ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+
+    student2 = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+    )
+    load_side_adapter(student2, ad_dir)
+    student.eval()
+    student2.eval()
+    with torch.no_grad():
+        assert torch.allclose(
+            student(ids, routing_policy="threshold"),
+            student2(ids, routing_policy="threshold"),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+
+    bad_meta = dict(meta)
+    bad_meta["rotary_dim"] = 16
+    (ad_dir / "adapter_config.json").write_text(json.dumps(bad_meta))
+    with pytest.raises(ValueError, match="rotary_dim"):
+        load_side_adapter(student2, ad_dir)
+
+    # S4: legacy adapter_config.json omitting Qwen3.5 fields must also be rejected
+    legacy_meta = {k: v for k, v in meta.items() if k not in ("rotary_dim", "attn_output_gate", "layer_types")}
+    (ad_dir / "adapter_config.json").write_text(json.dumps(legacy_meta))
+    with pytest.raises(ValueError, match="rotary_dim|attn_output_gate|layer_types"):
+        load_side_adapter(student2, ad_dir)
+
+    # S3: rejected topk decode must not mutate native recurrent hf_cache before raising
+    with torch.no_grad():
+        c_clean = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        c_dirty = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        student(ids[:, :prompt_len], cache=c_clean, routing_policy="threshold", force_routing="learned")
+        student(ids[:, :prompt_len], cache=c_dirty, routing_policy="threshold", force_routing="learned")
+        with pytest.raises(ValueError, match="threshold"):
+            student(ids[:, prompt_len : prompt_len + 1], cache=c_dirty, routing_policy="topk", force_routing="learned")
+        assert c_dirty.seq_len == prompt_len
+        out_clean = student(ids[:, prompt_len : prompt_len + 1], cache=c_clean, routing_policy="threshold", force_routing="learned")
+        out_after = student(ids[:, prompt_len : prompt_len + 1], cache=c_dirty, routing_policy="threshold", force_routing="learned")
+        assert torch.equal(out_clean, out_after), "Rejected topk decode mutated native recurrent cache!"
+
+    # S1: native recurrent forward accepts transformers 5.8.x positional (hidden_states, cache_params) signature
+    orig_nr = student.layers[0].mixer.native_recurrent
+    class _Legacy58Recurrent(torch.nn.Module):
+        def forward(self, hidden_states, cache_params=None):
+            return hidden_states
+    student.layers[0].mixer.native_recurrent = _Legacy58Recurrent()
+    try:
+        with torch.no_grad():
+            _ = student(ids[:, :8], force_routing="all_kv")
+    finally:
+        student.layers[0].mixer.native_recurrent = orig_nr
 
 
+def test_qwen35_dense_for_causal_lm_step0_and_streaming(tmp_path) -> None:
+    """Dense Qwen3.5 (e.g. Qwen3.8-27B) step-0 all_kv parity, streaming parity, and _load_hf_teacher without accelerate."""
+    import importlib.util
+    from pathlib import Path
+    from transformers import AutoModelForCausalLM
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+
+    torch.manual_seed(73)
+    tcfg = Qwen3_5TextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_conv_kernel_dim=4,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10_000_000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": True,
+            "mrope_section": [2, 1, 1],
+        },
+        tie_word_embeddings=False,
+    )
+    hf_teacher = AutoModelForCausalLM.from_config(tcfg).to(DEVICE).eval()
+    with torch.no_grad():
+        for mod in hf_teacher.modules():
+            if type(mod).__name__ == "Qwen3_5RMSNorm":
+                mod.weight.normal_(0.0, 0.1)
+
+    # S2: _load_hf_teacher loads local checkpoint cleanly without requiring accelerate
+    ckpt_dir = tmp_path / "qwen35_ckpt"
+    hf_teacher.save_pretrained(ckpt_dir)
+    spec = importlib.util.spec_from_file_location(
+        "distill_side_adapter", Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py"
+    )
+    assert spec is not None and spec.loader is not None
+    dsa_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dsa_mod)
+    reloaded = dsa_mod._load_hf_teacher(str(ckpt_dir), dtype=torch.float32, load_in_4bit=False)
+    assert type(reloaded).__name__ == "Qwen3_5ForCausalLM"
+    del reloaded
+
+    # S5: positional BlockExitConfig keeps layer_sliding_windows at its legacy index
+    cfg_pos = BlockExitConfig(
+        256, 64, 128, 2, 4, 2, 16, 1024, 1e6, 1e-6, True, False, True, 1.0, None, "silu", False, 1.0, None, [16, None]
+    )
+    assert cfg_pos.layer_sliding_windows == [16, None] and cfg_pos.rotary_dim is None
+
+    student = convert_hf_to_block_exit_adapter(
+        hf_teacher,
+        sink_tokens=4,
+        local_window=24,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+    ).eval()
+
+    ids = torch.randint(0, 256, (1, 64), device=DEVICE)
+    with torch.no_grad():
+        t_logits = hf_teacher(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+        assert (t_logits - s_logits).abs().max().item() < 1e-4
+
+        full_logits = student(ids, routing_policy="threshold", force_routing="learned")
+        cache = student.create_cache(1, dtype=torch.float32, device=DEVICE, initial_blocks=4)
+        pre = student(ids[:, :48], cache=cache, routing_policy="threshold", force_routing="learned")
+        dec = [pre] + [
+            student(ids[:, t : t + 1], cache=cache, routing_policy="threshold", force_routing="learned")
+            for t in range(48, 64)
+        ]
+        stream_logits = torch.cat(dec, dim=1)
+        assert (full_logits - stream_logits).abs().max().item() < 5e-4

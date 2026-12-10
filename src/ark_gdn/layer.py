@@ -129,9 +129,13 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    c = cos.view(1, -1, 1, x.shape[-1]).to(x.dtype)
-    s = sin.view(1, -1, 1, x.shape[-1]).to(x.dtype)
-    return (x * c) + (_rotate_half(x) * s)
+    rotary_dim = cos.shape[-1]
+    c = cos.view(1, -1, 1, rotary_dim).to(x.dtype)
+    s = sin.view(1, -1, 1, rotary_dim).to(x.dtype)
+    if rotary_dim == x.shape[-1]:
+        return (x * c) + (_rotate_half(x) * s)
+    x_rot = x[..., :rotary_dim]
+    return torch.cat(((x_rot * c) + (_rotate_half(x_rot) * s), x[..., rotary_dim:]), dim=-1)
 
 
 class SwiGLUMLP(nn.Module):

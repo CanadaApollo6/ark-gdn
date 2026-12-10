@@ -37,8 +37,15 @@ def _copy_linear(dst: nn.Linear, src: nn.Linear) -> None:
 
 
 def _is_unit_offset_rmsnorm(mod: nn.Module) -> bool:
-    """Return True for Gemma-style RMSNorm layers that compute `norm(x) * (1 + weight)`."""
-    return type(mod).__name__ in ("GemmaRMSNorm", "Gemma2RMSNorm", "Gemma3RMSNorm")
+    """Return True for zero-centered RMSNorm layers that compute `norm(x) * (1 + weight)`."""
+    return type(mod).__name__ in (
+        "GemmaRMSNorm",
+        "Gemma2RMSNorm",
+        "Gemma3RMSNorm",
+        "Qwen3_5RMSNorm",
+        "Qwen3_5MoeRMSNorm",
+        "Qwen3NextRMSNorm",
+    )
 
 
 def _copy_rmsnorm(dst: nn.Module, src: nn.Module) -> None:
@@ -54,21 +61,39 @@ def _copy_rmsnorm(dst: nn.Module, src: nn.Module) -> None:
             dst.weight.copy_(src.weight.to(device=dst.weight.device, dtype=dst.weight.dtype))
 
 
-def _extract_block_exit_rope(hc) -> tuple[float, float, float | None]:
-    """Validate and extract `(rope_theta, rope_linear_factor, rope_local_theta)` for Block-Exit conversion.
+def _extract_block_exit_rope(hc, head_dim: int) -> tuple[float, float, float | None, int | None]:
+    """Validate and extract `(rope_theta, rope_linear_factor, rope_local_theta, rotary_dim)` for Block-Exit conversion.
 
     Supports:
       - Standard single-RoPE models (Llama / Qwen2 / Qwen3) with `default` or `linear` scaling.
       - Hybrid sliding/global RoPE models (Gemma 3) with `rope_parameters = {'sliding_attention': ..., 'full_attention': ...}`
         or legacy `rope_local_base_freq` + `rope_scaling`.
+      - Partial RoPE / text-axis M-RoPE models (Qwen3.5 / Ornith) with `partial_rotary_factor` in `(0, 1]`.
     """
     rope_params = getattr(hc, "rope_parameters", None)
     rope_scaling = getattr(hc, "rope_scaling", None)
+    default_partial = getattr(hc, "partial_rotary_factor", None)
 
-    def _parse_single(d: dict, *, allow_linear: bool, fallback_theta: float | None = None) -> tuple[float, float]:
-        partial = d.get("partial_rotary_factor")
-        if partial is not None and abs(float(partial) - 1.0) > 1e-6:
-            raise ValueError(f"unsupported partial_rotary_factor={partial!r} (only full RoPE is supported)")
+    def _resolve_rotary_dim(partial: float | None) -> int | None:
+        if partial is None:
+            return None
+        pf = float(partial)
+        if pf <= 0.0 or pf > 1.0 + 1e-6:
+            raise ValueError(f"unsupported partial_rotary_factor={partial!r} (expected in (0, 1])")
+        if abs(pf - 1.0) <= 1e-6:
+            return None
+        rdim = int(head_dim * pf)
+        if rdim <= 0 or rdim > head_dim or (rdim % 2 != 0):
+            raise ValueError(
+                f"partial_rotary_factor={partial!r} with head_dim={head_dim} yields invalid rotary_dim={rdim}"
+            )
+        return rdim
+
+    def _parse_single(
+        d: dict, *, allow_linear: bool, fallback_theta: float | None = None
+    ) -> tuple[float, float, int | None]:
+        partial = d.get("partial_rotary_factor", default_partial)
+        rdim = _resolve_rotary_dim(partial)
         rtype = d.get("rope_type") or d.get("type")
         if rtype in (None, "default"):
             factor = 1.0
@@ -79,36 +104,45 @@ def _extract_block_exit_rope(hc) -> tuple[float, float, float | None]:
                 f"unsupported HF rope_type={rtype!r} (Block-Exit supports default and linear RoPE)"
             )
         theta = d.get("rope_theta", fallback_theta)
-        return float(10_000.0 if theta is None else theta), factor
+        return float(10_000.0 if theta is None else theta), factor, rdim
 
     # Gemma 3 transformers 5.x nested per-layer-type rope_parameters
     if isinstance(rope_params, dict) and ("full_attention" in rope_params or "sliding_attention" in rope_params):
         full_cfg = rope_params.get("full_attention")
         if not isinstance(full_cfg, dict):
             raise ValueError("HF rope_parameters missing 'full_attention' entry")
-        rope_theta, linear_factor = _parse_single(
+        rope_theta, linear_factor, rotary_dim = _parse_single(
             full_cfg, allow_linear=True, fallback_theta=getattr(hc, "rope_theta", None)
         )
         local_theta: float | None = None
         slide_cfg = rope_params.get("sliding_attention")
         if isinstance(slide_cfg, dict):
-            local_theta, _ = _parse_single(
+            local_theta, _, slide_rdim = _parse_single(
                 slide_cfg, allow_linear=False, fallback_theta=getattr(hc, "rope_local_base_freq", None)
             )
-        return rope_theta, linear_factor, local_theta
+            if slide_rdim != rotary_dim:
+                raise ValueError(
+                    f"mismatched partial rotary_dim between full_attention ({rotary_dim}) and sliding_attention ({slide_rdim})"
+                )
+        return rope_theta, linear_factor, local_theta, rotary_dim
 
     # Single-RoPE or legacy transformers 4.x layout
     base_theta = getattr(hc, "rope_theta", None)
     linear_factor = 1.0
+    rotary_dim = _resolve_rotary_dim(default_partial)
     for cfg_obj in (rope_scaling, rope_params):
         if isinstance(cfg_obj, dict):
-            parsed_theta, parsed_factor = _parse_single(cfg_obj, allow_linear=True, fallback_theta=base_theta)
+            parsed_theta, parsed_factor, parsed_rdim = _parse_single(
+                cfg_obj, allow_linear=True, fallback_theta=base_theta
+            )
             base_theta = parsed_theta
             if parsed_factor != 1.0:
                 linear_factor = parsed_factor
+            if parsed_rdim is not None:
+                rotary_dim = parsed_rdim
     local_base = getattr(hc, "rope_local_base_freq", None)
     rope_local_theta = float(local_base) if local_base is not None else None
-    return float(10_000.0 if base_theta is None else base_theta), linear_factor, rope_local_theta
+    return float(10_000.0 if base_theta is None else base_theta), linear_factor, rope_local_theta, rotary_dim
 
 
 def _check_supported_rope(hc) -> float:
@@ -618,7 +652,38 @@ def convert_hf_to_block_exit_adapter(
     if getattr(hc, "attn_logit_softcapping", None) is not None or getattr(hc, "final_logit_softcapping", None) is not None:
         raise ValueError("HF models with attention or final logit softcapping (e.g. Gemma 2) are not supported yet")
 
-    first_layer = inner.layers[0]
+    raw_layer_types = getattr(hc, "layer_types", None)
+    sliding_window = getattr(hc, "sliding_window", None)
+    layer_sliding_windows: list[int | None] | None = None
+    cfg_layer_types: list[str] | None = None
+    has_native_recurrent = False
+    first_full_idx = 0
+    if raw_layer_types is not None:
+        ltypes = list(raw_layer_types)
+        if len(ltypes) != int(hc.num_hidden_layers):
+            raise ValueError(
+                f"HF layer_types length ({len(ltypes)}) does not match num_hidden_layers ({hc.num_hidden_layers})"
+            )
+        valid_ltypes = {"full_attention", "sliding_attention", "linear_attention"}
+        bad_ltypes = [lt for lt in ltypes if lt not in valid_ltypes]
+        if bad_ltypes:
+            raise ValueError(f"Unsupported HF layer_types entries: {sorted(set(bad_ltypes))}")
+        full_indices = [i for i, lt in enumerate(ltypes) if lt == "full_attention"]
+        if not full_indices:
+            raise ValueError("HF model has no full_attention layers to adapt with Block-Exit Ark-GDN")
+        first_full_idx = full_indices[0]
+        has_native_recurrent = any(lt == "linear_attention" for lt in ltypes)
+        if has_native_recurrent:
+            cfg_layer_types = ltypes
+        if any(lt == "sliding_attention" for lt in ltypes):
+            if sliding_window is None:
+                raise ValueError("HF config specifies sliding_attention layers but sliding_window is None")
+            layer_sliding_windows = [
+                int(sliding_window) if lt == "sliding_attention" else None
+                for lt in ltypes
+            ]
+
+    first_layer = inner.layers[first_full_idx]
     first_attn = first_layer.self_attn
     if first_attn.o_proj.bias is not None:
         raise ValueError("HF models with o_proj bias are not supported yet")
@@ -628,8 +693,19 @@ def convert_hf_to_block_exit_adapter(
         first_layer, "post_feedforward_layernorm"
     )
 
-    head_dim = getattr(hc, "head_dim", None) or (hc.hidden_size // hc.num_attention_heads)
-    rope_theta, rope_linear_factor, rope_local_theta = _extract_block_exit_rope(hc)
+    head_dim = int(getattr(hc, "head_dim", None) or (hc.hidden_size // hc.num_attention_heads))
+    rope_theta, rope_linear_factor, rope_local_theta, rotary_dim = _extract_block_exit_rope(hc, head_dim)
+
+    expected_q_dim = int(hc.num_attention_heads) * head_dim
+    q_out_dim = int(getattr(first_attn.q_proj, "out_features", first_attn.q_proj.weight.shape[0]))
+    if q_out_dim == expected_q_dim:
+        attn_output_gate = False
+    elif q_out_dim == 2 * expected_q_dim:
+        attn_output_gate = True
+    else:
+        raise ValueError(
+            f"Unexpected q_proj out_features={q_out_dim} (expected {expected_q_dim} or {2 * expected_q_dim})"
+        )
 
     embed_scale = 1.0
     if hasattr(inner.embed_tokens, "scalar_embed_scale"):
@@ -649,31 +725,26 @@ def convert_hf_to_block_exit_adapter(
     else:
         raise ValueError(f"Unsupported HF MLP activation: {raw_act!r}")
 
-    layer_types = getattr(hc, "layer_types", None)
-    sliding_window = getattr(hc, "sliding_window", None)
-    layer_sliding_windows: list[int | None] | None = None
-    if layer_types is not None and any(lt == "sliding_attention" for lt in layer_types):
-        if sliding_window is None:
-            raise ValueError("HF config specifies sliding_attention layers but sliding_window is None")
-        layer_sliding_windows = [
-            int(sliding_window) if lt == "sliding_attention" else None
-            for lt in layer_types
-        ]
-        if all(sw is not None for sw in layer_sliding_windows):
-            raise ValueError("HF model has no full_attention layers to adapt with Block-Exit Ark-GDN")
-
     tie_word_embeddings = bool(
         getattr(hc, "tie_word_embeddings", getattr(hf_model.config, "tie_word_embeddings", False))
+    )
+    intermediate_size = int(
+        getattr(hc, "intermediate_size", None) or getattr(hc, "moe_intermediate_size", 0)
+    )
+    is_moe = not (
+        hasattr(first_layer.mlp, "gate_proj")
+        and hasattr(first_layer.mlp, "up_proj")
+        and hasattr(first_layer.mlp, "down_proj")
     )
 
     cfg = BlockExitConfig(
         vocab_size=int(hc.vocab_size),
         hidden_size=int(hc.hidden_size),
-        intermediate_size=int(hc.intermediate_size),
+        intermediate_size=intermediate_size,
         num_hidden_layers=int(hc.num_hidden_layers),
         num_heads=int(hc.num_attention_heads),
         num_kv_heads=int(getattr(hc, "num_key_value_heads", hc.num_attention_heads)),
-        head_dim=int(head_dim),
+        head_dim=head_dim,
         max_position_embeddings=int(getattr(hc, "max_position_embeddings", 32_768)),
         rope_theta=float(rope_theta),
         rms_norm_eps=float(getattr(hc, "rms_norm_eps", 1e-6)),
@@ -686,6 +757,9 @@ def convert_hf_to_block_exit_adapter(
         use_post_norms=use_post_norms,
         rope_linear_factor=float(rope_linear_factor),
         rope_local_theta=rope_local_theta,
+        rotary_dim=rotary_dim,
+        attn_output_gate=attn_output_gate,
+        layer_types=cfg_layer_types,
         layer_sliding_windows=layer_sliding_windows,
         sink_tokens=sink_tokens,
         local_window=local_window,
@@ -704,14 +778,15 @@ def convert_hf_to_block_exit_adapter(
     backbone_dtype = ref_param.dtype
     device = ref_param.device
     is_quantized = hasattr(first_attn.q_proj.weight, "quant_state") or type(first_attn.q_proj).__name__ != "Linear"
-    reuse_backbone = bool(share_backbone or is_quantized)
+    reuse_backbone = bool(share_backbone or is_quantized or has_native_recurrent or is_moe)
 
     student = BlockExitArkGDNForCausalLM(cfg, defer_backbone=reuse_backbone).to(device=device, dtype=backbone_dtype)
+    student._hf_text_config = hc
 
     # Promote ONLY the lightweight trainable side-adapter parameters to FP32 master weights!
     prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
     for blk in student.layers:
-        if blk.mixer.is_sliding_only:
+        if not blk.mixer.is_adapted:
             continue
         for name, mod in blk.mixer.named_modules():
             if any(name == pref or name.startswith(pref) for pref in prefixes):
@@ -744,18 +819,25 @@ def convert_hf_to_block_exit_adapter(
             else:
                 _copy_rmsnorm(dst_block.mlp_norm, src_layer.post_attention_layernorm)
 
-            src_attn = src_layer.self_attn
             dst_mix = dst_block.mixer
             if reuse_backbone:
                 dst_block.mlp = src_layer.mlp
+            else:
+                _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
+                _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
+                _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
+
+            if dst_mix.is_native_recurrent:
+                dst_mix.native_recurrent = src_layer.linear_attn
+                continue
+
+            src_attn = src_layer.self_attn
+            if reuse_backbone:
                 dst_mix.q_proj = src_attn.q_proj
                 dst_mix.k_proj = src_attn.k_proj
                 dst_mix.v_proj = src_attn.v_proj
                 dst_mix.o_proj = src_attn.o_proj
             else:
-                _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
-                _copy_linear(dst_block.mlp.up_proj, src_layer.mlp.up_proj)
-                _copy_linear(dst_block.mlp.down_proj, src_layer.mlp.down_proj)
                 _copy_linear(dst_mix.q_proj, src_attn.q_proj)
                 _copy_linear(dst_mix.k_proj, src_attn.k_proj)
                 _copy_linear(dst_mix.v_proj, src_attn.v_proj)
@@ -804,7 +886,7 @@ def stage1_block_exit_transfer(
 
     device = next(student.parameters()).device
     use_amp = amp_dtype is not None and device.type == "cuda"
-    n_adapted = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
+    n_adapted = sum(1 for blk in student.layers if blk.mixer.is_adapted)
     if n_adapted == 0:
         raise ValueError("stage1_block_exit_transfer requires at least one adapted global layer")
     H_q, H_kv, G, D = cfg.num_heads, cfg.num_kv_heads, cfg.num_kv_groups, cfg.head_dim
@@ -828,7 +910,7 @@ def stage1_block_exit_transfer(
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             x = student._embed(input_ids)
             for blk in student.layers:
-                h_ins.append(None if blk.mixer.is_sliding_only else blk.attn_norm(x).detach())
+                h_ins.append(None if not blk.mixer.is_adapted else blk.attn_norm(x).detach())
                 x = blk(x, rotary=student._rotary_for_block(blk), force_routing="all_kv")
 
         pos = torch.arange(T, device=device)
@@ -852,12 +934,13 @@ def stage1_block_exit_transfer(
         step_loss = 0.0
         for blk, h in zip(student.layers, h_ins):
             m = blk.mixer
-            if m.is_sliding_only or h is None:
+            if not m.is_adapted or h is None:
                 continue
             scale = m.attn_scale
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 with torch.no_grad():
-                    q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
+                    q_raw, _ = m._project_q_and_gate(h)
+                    k_raw, v_raw = m.k_proj(h), m.v_proj(h)
                     v = v_raw.view(B, T, H_kv, D)
                     k_norope = k_raw.view(B, T, H_kv, D)
                     q_exp = q_raw.view(B, T, H_q, D)
@@ -1008,7 +1091,7 @@ def stage1_block_exit_transfer(
         # inverted heads can rely on semantic/hidden novelty while OOD passkey heads stay anchored.
         with torch.no_grad():
             for blk in student.layers:
-                if blk.mixer.is_sliding_only:
+                if not blk.mixer.is_adapted:
                     continue
                 blk.mixer.router_stat_weights[:, 0].clamp_(0.3, 2.0)
                 blk.mixer.router_stat_weights[:, 1].clamp_(0.0, 1.5)
@@ -1183,7 +1266,7 @@ def calibrate_block_exit_thresholds(
     for blk in student.layers:
         m = blk.mixer
         rot = student._rotary_for_block(blk)
-        if not m.is_sliding_only:
+        if m.is_adapted:
             layer_scores: list[torch.Tensor] = []
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 for x_cpu in xs_cpu:
@@ -1191,7 +1274,8 @@ def calibrate_block_exit_thresholds(
                     B, T, _ = x.shape
                     cos, sin = rot(T, offset=0, device=device)
                     h = blk.attn_norm(x)
-                    q_raw, k_raw, v_raw = m.q_proj(h), m.k_proj(h), m.v_proj(h)
+                    q_raw, _ = m._project_q_and_gate(h)
+                    k_raw, v_raw = m.k_proj(h), m.v_proj(h)
                     v = v_raw.view(B, T, H_kv, D)
                     k_norope = k_raw.view(B, T, H_kv, D)
                     q_exp = q_raw.view(B, T, H_q, D)
@@ -1272,12 +1356,15 @@ def export_side_adapter(
 
     meta = model.config.to_dict()
     meta["adapter_type"] = "block_exit_ark_gdn"
-    is_v3_router = (
+    is_v3_or_extended = (
         model.config.router_sem_mode != "tanh"
         or model.config.router_hnov_scale > 0.0
         or abs(model.config.router_sem_scale - 0.4) > 1e-6
+        or model.config.rotary_dim is not None
+        or model.config.attn_output_gate
+        or model.config.layer_types is not None
     )
-    meta["m3tis_adapter_version"] = 2 if is_v3_router else 1
+    meta["m3tis_adapter_version"] = 2 if is_v3_or_extended else 1
     if base_model_id is not None:
         meta["base_model_id"] = base_model_id
     cfg_tmp = out_path / "adapter_config.json.tmp"
@@ -1322,6 +1409,12 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
             if key in meta and int(meta[key]) != int(getattr(model.config, key)):
                 raise ValueError(
                     f"Side-adapter {key}={meta[key]} does not match model.config.{key}={getattr(model.config, key)}"
+                )
+        for key, legacy_default in (("rotary_dim", None), ("attn_output_gate", False), ("layer_types", None)):
+            val = meta.get(key, legacy_default)
+            if val != getattr(model.config, key):
+                raise ValueError(
+                    f"Side-adapter {key}={val!r} does not match model.config.{key}={getattr(model.config, key)!r}"
                 )
         # Preserve exact backward compatibility with legacy v1 exports that omitted V3 router fields.
         if "router_sem_mode" in meta:

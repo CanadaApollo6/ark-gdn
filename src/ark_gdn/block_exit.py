@@ -327,6 +327,9 @@ class BlockExitConfig:
     gdn_k_lora_rank: int = 64
     gdn_v_lora_rank: int = 32
     kv_block_size: int = 32
+    rotary_dim: int | None = None
+    attn_output_gate: bool = False
+    layer_types: list[str] | None = None  # e.g. ["linear_attention", ..., "full_attention"]
 
     def __post_init__(self) -> None:
         if self.num_heads % self.num_kv_heads != 0:
@@ -342,12 +345,32 @@ class BlockExitConfig:
             raise ValueError(
                 f"layer_sliding_windows length ({len(self.layer_sliding_windows)}) must match num_hidden_layers ({self.num_hidden_layers})"
             )
+        if self.rotary_dim is not None:
+            if self.rotary_dim <= 0 or self.rotary_dim > self.head_dim or (self.rotary_dim % 2 != 0):
+                raise ValueError(
+                    f"rotary_dim ({self.rotary_dim}) must be an even integer in (0, head_dim={self.head_dim}]"
+                )
+        if self.layer_types is not None:
+            if len(self.layer_types) != self.num_hidden_layers:
+                raise ValueError(
+                    f"layer_types length ({len(self.layer_types)}) must match num_hidden_layers ({self.num_hidden_layers})"
+                )
+            valid_types = {"full_attention", "sliding_attention", "linear_attention"}
+            bad = [lt for lt in self.layer_types if lt not in valid_types]
+            if bad:
+                raise ValueError(f"Unsupported layer_types entries: {sorted(set(bad))}")
+            if "full_attention" not in self.layer_types:
+                raise ValueError("layer_types must include at least one 'full_attention' layer")
         if self.router_sem_mode not in ("zscore", "tanh"):
             raise ValueError(f"router_sem_mode must be 'zscore' or 'tanh', got {self.router_sem_mode!r}")
         if self.router_sem_scale <= 0.0:
             raise ValueError(f"router_sem_scale must be > 0, got {self.router_sem_scale}")
         if self.router_hnov_scale < 0.0:
             raise ValueError(f"router_hnov_scale must be >= 0, got {self.router_hnov_scale}")
+
+    @property
+    def effective_rotary_dim(self) -> int:
+        return self.head_dim if self.rotary_dim is None else self.rotary_dim
 
     @property
     def num_kv_groups(self) -> int:
@@ -377,6 +400,7 @@ class BlockExitLayerCache:
         device: torch.device,
         initial_blocks: int = 8,
         sliding_window: int | None = None,
+        is_native_recurrent: bool = False,
     ) -> None:
         B = batch_size
         H_kv = config.num_kv_heads
@@ -389,6 +413,13 @@ class BlockExitLayerCache:
         self.dtype = dtype
         self.device = device
         self.sliding_window = sliding_window
+        self.is_native_recurrent = bool(is_native_recurrent)
+
+        if self.is_native_recurrent:
+            self.sliding_window = None
+            self.global_kv = None
+            self.gdn_state = None
+            return
 
         if sliding_window is not None:
             # Frozen exact sliding-window layer (e.g. Gemma 3 local layers): O(1) ring buffer only
@@ -456,6 +487,8 @@ class BlockExitLayerCache:
         self.pending_keep_block = torch.zeros((B, H_kv), device=device, dtype=torch.bool)
 
     def allocated_bytes(self) -> int:
+        if self.is_native_recurrent:
+            return 0
         elem = torch.tensor([], dtype=self.dtype).element_size()
         B, H_kv, D = self.batch_size, self.config.num_kv_heads, self.config.head_dim
         if self.sliding_window is not None:
@@ -471,6 +504,26 @@ class BlockExitLayerCache:
         return sink_bytes + ring_bytes + self.global_kv.allocated_bytes() + gdn_bytes + stats_bytes
 
 
+def _hf_cache_bytes(hf_cache: object | None) -> int:
+    if hf_cache is None:
+        return 0
+    total = 0
+    seen: set[int] = set()
+    for layer in getattr(hf_cache, "layers", ()):
+        for attr in ("conv_states", "recurrent_states", "conv_state", "recurrent_state"):
+            val = getattr(layer, attr, None)
+            if isinstance(val, torch.Tensor):
+                if id(val) not in seen:
+                    seen.add(id(val))
+                    total += val.numel() * val.element_size()
+            elif isinstance(val, dict):
+                for t in val.values():
+                    if isinstance(t, torch.Tensor) and id(t) not in seen:
+                        seen.add(id(t))
+                        total += t.numel() * t.element_size()
+    return total
+
+
 class BlockExitArkCache:
     """Multi-layer streaming cache for BlockExitArkGDNForCausalLM."""
 
@@ -482,6 +535,7 @@ class BlockExitArkCache:
         dtype: torch.dtype = torch.bfloat16,
         device: torch.device | str = "cuda",
         initial_blocks: int = 8,
+        hf_text_config: object | None = None,
     ) -> None:
         self.config = config
         self.batch_size = batch_size
@@ -489,6 +543,19 @@ class BlockExitArkCache:
         self.device = torch.device(device)
         self.seq_len = 0
         sws = config.layer_sliding_windows
+        ltypes = config.layer_types
+        has_native_rec = ltypes is not None and any(lt == "linear_attention" for lt in ltypes)
+        if has_native_rec:
+            if hf_text_config is None:
+                raise ValueError(
+                    "BlockExitArkCache requires `hf_text_config` for models with native linear_attention layers"
+                )
+            from transformers.cache_utils import DynamicCache
+
+            self.hf_cache: object | None = DynamicCache(config=hf_text_config)
+        else:
+            self.hf_cache = None
+
         self.layers = [
             BlockExitLayerCache(
                 batch_size,
@@ -497,12 +564,14 @@ class BlockExitArkCache:
                 device=self.device,
                 initial_blocks=initial_blocks,
                 sliding_window=(sws[i] if sws is not None else None),
+                is_native_recurrent=(ltypes is not None and ltypes[i] == "linear_attention"),
             )
             for i in range(config.num_hidden_layers)
         ]
 
     def memory_stats(self) -> dict[str, float]:
-        total_b = sum(lc.allocated_bytes() for lc in self.layers)
+        native_rec_b = _hf_cache_bytes(self.hf_cache)
+        total_b = sum(lc.allocated_bytes() for lc in self.layers) + native_rec_b
         global_kv_b = sum(lc.global_kv.allocated_bytes() for lc in self.layers if lc.global_kv is not None)
         gdn_b = sum(
             lc.gdn_state.numel() * lc.gdn_state.element_size()
@@ -511,12 +580,18 @@ class BlockExitArkCache:
         )
         elem = torch.tensor([], dtype=self.dtype).element_size()
         seq_t = max(self.seq_len, 1)
-        # Fair dense baseline: sliding layers cap at min(T, sw); global layers hold all T tokens
+        # Fair dense baseline: sliding layers cap at min(T, sw); global layers hold all T tokens;
+        # native linear_attention layers hold the same O(1) recurrent state in both baselines.
         dense_toks_sum = sum(
-            min(seq_t, lc.sliding_window) if lc.sliding_window is not None else seq_t
+            0
+            if lc.is_native_recurrent
+            else (min(seq_t, lc.sliding_window) if lc.sliding_window is not None else seq_t)
             for lc in self.layers
         )
-        dense_b = dense_toks_sum * 2 * self.batch_size * self.config.num_kv_heads * self.config.head_dim * elem
+        dense_b = (
+            dense_toks_sum * 2 * self.batch_size * self.config.num_kv_heads * self.config.head_dim * elem
+            + native_rec_b
+        )
         adapted_layers = [lc for lc in self.layers if lc.global_kv is not None]
         total_global_toks = sum(int(lc.global_kv.kv_lens.sum().item()) for lc in adapted_layers)
         total_evicted_slots = (
@@ -530,6 +605,7 @@ class BlockExitArkCache:
             "total_allocated_mib": total_b / (1024.0 ** 2),
             "global_paged_kv_mib": global_kv_b / (1024.0 ** 2),
             "gdn_state_mib": gdn_b / (1024.0 ** 2),
+            "native_recurrent_state_mib": native_rec_b / (1024.0 ** 2),
             "dense_kv_mib": dense_b / (1024.0 ** 2),
             "vram_savings_x": dense_b / max(total_b, 1),
             "global_retained_fraction": total_global_toks / max(total_evicted_slots, 1),
@@ -554,16 +630,32 @@ class BlockExitArkGDNLayer(nn.Module):
         self.sliding_window = (
             config.layer_sliding_windows[layer_idx] if config.layer_sliding_windows is not None else None
         )
-        self.is_sliding_only = self.sliding_window is not None
+        layer_type = config.layer_types[layer_idx] if config.layer_types is not None else None
+        self.is_native_recurrent = layer_type == "linear_attention"
+        self.is_sliding_only = (self.sliding_window is not None) and not self.is_native_recurrent
 
-        # Frozen pretrained base attention projections (1:1 HF Llama / Qwen2 / Qwen3 / Gemma 3)
+        if self.is_native_recurrent:
+            # Frozen native linear-attention / GDN layer (e.g. Qwen3.5 / Ornith): delegate verbatim to HF module
+            self.native_recurrent: nn.Module = nn.Identity()
+            self.q_proj = None  # type: ignore[assignment]
+            self.k_proj = None  # type: ignore[assignment]
+            self.v_proj = None  # type: ignore[assignment]
+            self.o_proj = None  # type: ignore[assignment]
+            self.q_norm = None
+            self.k_norm = None
+            self.q_norm_rec = None
+            self.k_norm_rec = None
+            return
+
+        # Frozen pretrained base attention projections (1:1 HF Llama / Qwen2 / Qwen3 / Gemma 3 / Qwen3.5)
+        q_out_dim = self.q_dim * 2 if config.attn_output_gate else self.q_dim
         if defer_backbone:
             self.q_proj = None  # type: ignore[assignment]
             self.k_proj = None  # type: ignore[assignment]
             self.v_proj = None  # type: ignore[assignment]
             self.o_proj = None  # type: ignore[assignment]
         else:
-            self.q_proj = nn.Linear(self.hidden_size, self.q_dim, bias=config.qkv_bias)
+            self.q_proj = nn.Linear(self.hidden_size, q_out_dim, bias=config.qkv_bias)
             self.k_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
             self.v_proj = nn.Linear(self.hidden_size, self.kv_dim, bias=config.qkv_bias)
             self.o_proj = nn.Linear(self.q_dim, self.hidden_size, bias=False)
@@ -619,6 +711,10 @@ class BlockExitArkGDNLayer(nn.Module):
         nn.init.constant_(self.mass_proj.bias, -2.5)
         self.raw_mass_scale = nn.Parameter(torch.full((self.num_heads,), 0.54132485, dtype=torch.float32))
 
+    @property
+    def is_adapted(self) -> bool:
+        return not self.is_sliding_only and not self.is_native_recurrent
+
     @staticmethod
     def adapter_param_prefixes() -> tuple[str, ...]:
         return (
@@ -638,6 +734,22 @@ class BlockExitArkGDNLayer(nn.Module):
             "mass_proj",
             "raw_mass_scale",
         )
+
+    def _project_q_and_gate(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return `(q_raw [B, T, q_dim], gate [B, T, q_dim] | None)` matching HF Qwen3.5 `attn_output_gate`."""
+        B, T, _ = x.shape
+        q_full = self.q_proj(x)
+        if not self.config.attn_output_gate:
+            return q_full, None
+        q_part, gate = torch.chunk(q_full.view(B, T, self.num_heads, self.head_dim * 2), 2, dim=-1)
+        return q_part.reshape(B, T, self.q_dim), gate.reshape(B, T, self.q_dim)
+
+    def _finish_attn_out(self, o_bh: torch.Tensor, gate: torch.Tensor | None) -> torch.Tensor:
+        B, _, T, _ = o_bh.shape
+        out = o_bh.transpose(1, 2).reshape(B, T, self.q_dim)
+        if gate is not None:
+            out = out * torch.sigmoid(gate)
+        return self.o_proj(out)
 
     def _compute_log_decay(self, x: torch.Tensor) -> torch.Tensor:
         a = _safe_linear(self.a_proj, x).float()
@@ -774,7 +886,7 @@ class BlockExitArkGDNLayer(nn.Module):
         scale = self.attn_scale
         gdn_q_scale = D ** -0.5
 
-        q_raw = self.q_proj(x)
+        q_raw, q_gate = self._project_q_and_gate(x)
         k_raw = self.k_proj(x)
         v_raw = self.v_proj(x)
         v = v_raw.view(B, 1, H_kv, D)
@@ -799,13 +911,13 @@ class BlockExitArkGDNLayer(nn.Module):
             v_s = lc.ring_v[:, :, : lc.ring_count, :].repeat_interleave(G, dim=1).float()
             sc = torch.matmul(q_bh.float(), k_s.transpose(-2, -1)) * scale
             o_bh = torch.matmul(torch.softmax(sc, dim=-1), v_s).to(x.dtype)
-            return self.o_proj(o_bh.transpose(1, 2).reshape(B, 1, self.q_dim))
+            return self._finish_attn_out(o_bh, q_gate)
 
         if force_routing == "all_kv":
             assert lc.global_kv is not None
             lc.global_kv.append_decode_step(k_exp, v, torch.ones((B, 1, H_kv), device=x.device, dtype=torch.bool))
             o_bh, _ = lc.global_kv.decode_attention(q_bh, scale=scale)
-            return self.o_proj(o_bh.transpose(1, 2).reshape(B, 1, self.q_dim))
+            return self._finish_attn_out(o_bh, q_gate)
 
         # 1. If still inside sink prefix (offset < S), write straight to sink slots!
         if offset < S:
@@ -816,7 +928,7 @@ class BlockExitArkGDNLayer(nn.Module):
             v_s = lc.sink_v[:, :, : lc.sink_len, :].repeat_interleave(G, dim=1).float()
             sc = torch.matmul(q_bh.float(), k_s.transpose(-2, -1)) * scale
             o_bh = torch.matmul(torch.softmax(sc, dim=-1), v_s).to(x.dtype)
-            return self.o_proj(o_bh.transpose(1, 2).reshape(B, 1, self.q_dim))
+            return self._finish_attn_out(o_bh, q_gate)
 
         # 2. Check if token j_evict = offset - W is exiting the local ring buffer!
         if offset >= S + W:
@@ -969,7 +1081,7 @@ class BlockExitArkGDNLayer(nn.Module):
             w_E = torch.where(has_D, torch.sigmoid(ms * (lse_E - log_d - s_gdn)), torch.ones_like(lse_E))
             o_merged = (w_E.unsqueeze(-1) * o_E.float() + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh).to(x.dtype)
 
-        return self.o_proj(o_merged.transpose(1, 2).reshape(B, 1, self.q_dim))
+        return self._finish_attn_out(o_merged, q_gate)
 
     def forward(
         self,
@@ -986,6 +1098,12 @@ class BlockExitArkGDNLayer(nn.Module):
         if cache is not None and offset > 0 and T != 1:
             raise ValueError(f"multi-token prefill on non-empty cache is unsupported (offset={offset}, T={T})")
 
+        if self.is_native_recurrent:
+            hf_cache = cache.hf_cache if cache is not None else None
+            # Pass (hidden_states, cache) positionally for compatibility with both
+            # transformers 5.8.x (`cache_params`) and 5.27+ (`cache`).
+            return self.native_recurrent(x, hf_cache)
+
         lc = cache.layers[self.layer_idx] if cache is not None else None
         if lc is not None and offset > 0 and T == 1:
             if routing_policy != "threshold":
@@ -997,7 +1115,7 @@ class BlockExitArkGDNLayer(nn.Module):
         H_q, H_kv, G, D = self.num_heads, self.num_kv_heads, self.num_kv_groups, self.head_dim
         S, W, B_span = self.config.sink_tokens, self.config.local_window, self.config.block_span
 
-        q_raw = self.q_proj(x)
+        q_raw, q_gate = self._project_q_and_gate(x)
         k_raw = self.k_proj(x)
         v_raw = self.v_proj(x)
         v = v_raw.view(B, T, H_kv, D)
@@ -1026,7 +1144,7 @@ class BlockExitArkGDNLayer(nn.Module):
                 slots = torch.arange(ring_start, T, device=x.device) % sw
                 lc.ring_k_exp[:, :, slots, :] = k_bh[:, :, ring_start:T, :].to(lc.dtype)
                 lc.ring_v[:, :, slots, :] = v_bh[:, :, ring_start:T, :].to(lc.dtype)
-            return self.o_proj(o_bh.transpose(1, 2).reshape(B, T, self.q_dim))
+            return self._finish_attn_out(o_bh, q_gate)
 
         # Dense teacher parity mode (matches untouched HF teacher to floating-point rounding)
         if force_routing == "all_kv":
@@ -1042,7 +1160,7 @@ class BlockExitArkGDNLayer(nn.Module):
                 k_rep = k_bh.repeat_interleave(G, dim=1)
                 v_rep = v_bh.repeat_interleave(G, dim=1)
                 o_bh = F.scaled_dot_product_attention(q_bh, k_rep, v_rep, is_causal=True, scale=self.attn_scale)
-            return self.o_proj(o_bh.transpose(1, 2).reshape(B, T, self.q_dim))
+            return self._finish_attn_out(o_bh, q_gate)
 
         # 1. O(T * (S + W)) Exact Base Softmax over Sinks U Local(W) + causal win_mid accumulation
         o_base, lse_base, win_mid = _base_local_sink_attention_prefill(
@@ -1241,7 +1359,7 @@ class BlockExitArkGDNLayer(nn.Module):
                     lc.ring_win_mid[:, :, slot] = win_mid[:, :, j]
                     lc.ring_partial_score[:, :, slot] = partial_scores[:, :, j]
 
-        return self.o_proj(o_merged.transpose(1, 2).reshape(B, T, self.q_dim))
+        return self._finish_attn_out(o_merged, q_gate)
 
 
 class BlockExitArkGDNBlock(nn.Module):
@@ -1284,6 +1402,8 @@ class BlockExitArkGDNBlock(nn.Module):
             attn_out = self.post_attn_norm(attn_out)
         x = x + attn_out
         mlp_out = self.mlp(self.mlp_norm(x))
+        if isinstance(mlp_out, tuple):
+            mlp_out = mlp_out[0]
         if self.post_mlp_norm is not None:
             mlp_out = self.post_mlp_norm(mlp_out)
         x = x + mlp_out
@@ -1300,13 +1420,13 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             nn.Identity() if defer_backbone else nn.Embedding(config.vocab_size, config.hidden_size)
         )
         self.rotary = RotaryEmbedding(
-            config.head_dim,
+            config.effective_rotary_dim,
             config.max_position_embeddings,
             config.rope_theta,
             linear_factor=config.rope_linear_factor,
         )
         self.rotary_local = (
-            RotaryEmbedding(config.head_dim, config.max_position_embeddings, config.rope_local_theta)
+            RotaryEmbedding(config.effective_rotary_dim, config.max_position_embeddings, config.rope_local_theta)
             if config.rope_local_theta is not None
             else None
         )
@@ -1321,6 +1441,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             self.lm_head.weight = self.embed_tokens.weight
         self.register_buffer("_embed_scale", torch.tensor(float(config.embed_scale), dtype=torch.float32), persistent=False)
         self.gradient_checkpointing: bool = False
+        self._hf_text_config: object | None = None
 
     def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
@@ -1339,22 +1460,31 @@ class BlockExitArkGDNForCausalLM(nn.Module):
     def freeze_backbone(self) -> list[nn.Parameter]:
         """Freeze 100% of pretrained backbone weights; return ONLY trainable side-adapter parameters."""
         prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
+        adapted_ids = {i for i, blk in enumerate(self.layers) if blk.mixer.is_adapted}
         trainable: list[nn.Parameter] = []
         for name, p in self.named_parameters():
-            is_adapter = ".mixer." in name and any(f".mixer.{pref}" in name for pref in prefixes)
+            is_adapter = False
+            if name.startswith("layers.") and ".mixer." in name:
+                parts = name.split(".", 3)
+                if len(parts) >= 4 and parts[1].isdigit() and int(parts[1]) in adapted_ids:
+                    is_adapter = any(parts[3].startswith(pref) for pref in prefixes)
             p.requires_grad_(is_adapter)
             if is_adapter:
                 trainable.append(p)
         return trainable
 
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
-        """Extract ONLY the lightweight side-adapter tensors (~2% of model size)."""
+        """Extract ONLY the lightweight side-adapter tensors (~0.1-2% of model size)."""
         prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
-        return {
-            k: v.detach().cpu().contiguous()
-            for k, v in self.state_dict().items()
-            if ".mixer." in k and any(f".mixer.{pref}" in k for pref in prefixes)
-        }
+        adapted_ids = {i for i, blk in enumerate(self.layers) if blk.mixer.is_adapted}
+        out: dict[str, torch.Tensor] = {}
+        for k, v in self.state_dict().items():
+            if k.startswith("layers.") and ".mixer." in k:
+                parts = k.split(".", 3)
+                if len(parts) >= 4 and parts[1].isdigit() and int(parts[1]) in adapted_ids:
+                    if any(parts[3].startswith(pref) for pref in prefixes):
+                        out[k] = v.detach().cpu().contiguous()
+        return out
 
     def create_cache(
         self,
@@ -1371,6 +1501,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             dtype=dtype if dtype is not None else ref.dtype,
             device=device if device is not None else ref.device,
             initial_blocks=initial_blocks,
+            hf_text_config=self._hf_text_config,
         )
 
     def forward(
@@ -1383,6 +1514,16 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         force_routing: BlockExitForceRouting = "learned",
         last_only: bool = False,
     ) -> torch.Tensor:
+        if cache is not None and cache.seq_len > 0:
+            T = input_ids.shape[1]
+            if T != 1:
+                raise ValueError(
+                    f"multi-token prefill on non-empty cache is unsupported (offset={cache.seq_len}, T={T})"
+                )
+            if routing_policy != "threshold":
+                raise ValueError(
+                    f"Single-token cached decode requires routing_policy='threshold', got {routing_policy!r}"
+                )
         x = self._embed(input_ids)
         use_ckpt = self.training and self.gradient_checkpointing and cache is None and torch.is_grad_enabled()
         for blk in self.layers:

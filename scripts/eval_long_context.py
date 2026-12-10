@@ -207,9 +207,21 @@ def main() -> None:
     print(f"Loading {model_id} + side-adapter {ad_dir} ({'4-bit NF4 ' if args.load_in_4bit else ''}{dtype})...", flush=True)
     tok = AutoTokenizer.from_pretrained(model_id)
     teacher = _load_hf_teacher(model_id, dtype=dtype, load_in_4bit=args.load_in_4bit).eval()
-    if not args.load_in_4bit:
+    if not args.load_in_4bit and not hasattr(teacher, "hf_device_map"):
         teacher.to(device)
-    student = convert_hf_to_block_exit_adapter(teacher, share_backbone=True)
+    conv_kw: dict = {"share_backbone": True}
+    for k in (
+        "sink_tokens",
+        "local_window",
+        "block_span",
+        "gdn_q_lora_rank",
+        "gdn_k_lora_rank",
+        "gdn_v_lora_rank",
+        "kv_block_size",
+    ):
+        if k in ad_cfg:
+            conv_kw[k] = int(ad_cfg[k])
+    student = convert_hf_to_block_exit_adapter(teacher, **conv_kw)
     del teacher
     load_side_adapter(student, ad_dir)
     student.eval()
@@ -226,7 +238,7 @@ def main() -> None:
         filler = tok.encode(txt, add_special_tokens=False)
 
     base_thresholds = [
-        None if blk.mixer.is_sliding_only else blk.mixer.router_threshold.detach().clone()
+        None if not blk.mixer.is_adapted else blk.mixer.router_threshold.detach().clone()
         for blk in student.layers
     ]
 

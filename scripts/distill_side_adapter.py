@@ -386,8 +386,10 @@ def eval_ppl(model, batches: list[torch.Tensor], device: torch.device, amp_dtype
 
 
 def _load_hf_teacher(model_id: str, dtype: torch.dtype, *, load_in_4bit: bool = False):
+    import importlib.util
     from transformers import AutoModelForCausalLM
 
+    has_accelerate = importlib.util.find_spec("accelerate") is not None
     kw: dict = {"dtype": dtype}
     if load_in_4bit:
         from transformers import BitsAndBytesConfig
@@ -398,6 +400,9 @@ def _load_hf_teacher(model_id: str, dtype: torch.dtype, *, load_in_4bit: bool = 
             bnb_4bit_use_double_quant=True,
             bnb_4bit_compute_dtype=dtype,
         )
+        kw["device_map"] = {"": 0}
+    elif torch.cuda.is_available() and has_accelerate:
+        kw["low_cpu_mem_usage"] = True
         kw["device_map"] = {"": 0}
     try:
         return AutoModelForCausalLM.from_pretrained(model_id, **kw)
@@ -553,7 +558,7 @@ def main() -> None:
     teacher = _load_hf_teacher(args.model, dtype=dtype, load_in_4bit=args.load_in_4bit).eval()
     for param in teacher.parameters():
         param.requires_grad_(False)
-    if not args.load_in_4bit:
+    if not args.load_in_4bit and not hasattr(teacher, "hf_device_map"):
         teacher.to(device)
 
     s1_start = 0
@@ -700,7 +705,7 @@ def main() -> None:
         adapter_params = student.freeze_backbone()
         n_total = sum(p.numel() for p in student.parameters())
         n_adapt = sum(p.numel() for p in adapter_params)
-        n_adapted_layers = sum(1 for blk in student.layers if not blk.mixer.is_sliding_only)
+        n_adapted_layers = sum(1 for blk in student.layers if blk.mixer.is_adapted)
         print(
             f"Backbone 100% frozen ({n_total/1e6:.1f}M params stored, {n_adapted_layers}/{len(student.layers)} adapted layers) | "
             f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({2*n_adapt/1e6:.1f} MB BF16)",
