@@ -47,6 +47,7 @@ def _is_unit_offset_rmsnorm(mod: nn.Module) -> bool:
         "Qwen3_5RMSNorm",
         "Qwen3_5MoeRMSNorm",
         "Qwen3NextRMSNorm",
+        "Qwen4ExpTextRMSNorm",
     )
 
 
@@ -225,7 +226,7 @@ def convert_hf_causal_lm(
         if not cfg.tie_word_embeddings:
             student.lm_head.weight.copy_(hf_model.lm_head.weight.float())
 
-        for dst_block, src_layer in zip(student.layers, inner.layers):
+        for layer_idx, (dst_block, src_layer) in enumerate(zip(student.layers, inner.layers)):
             dst_block.attn_norm.weight.copy_(src_layer.input_layernorm.weight.float())
             dst_block.mlp_norm.weight.copy_(src_layer.post_attention_layernorm.weight.float())
             _copy_linear(dst_block.mlp.gate_proj, src_layer.mlp.gate_proj)
@@ -659,9 +660,15 @@ def convert_hf_to_block_exit_adapter(
     layer_sliding_windows: list[int | None] | None = None
     cfg_layer_types: list[str] | None = None
     has_native_recurrent = False
+    has_indexed_attn = False
+    is_indexed_layer: list[bool] = [False] * int(hc.num_hidden_layers)
     first_full_idx = 0
     if raw_layer_types is not None:
-        ltypes = list(raw_layer_types)
+        # Qwen4ExpTextConfig uses "indexed_attention" for QSA global layers; map to
+        # "full_attention" in BlockExitConfig while preserving native indexed attention for teacher paths.
+        is_indexed_layer = [lt == "indexed_attention" for lt in raw_layer_types]
+        has_indexed_attn = any(is_indexed_layer)
+        ltypes = ["full_attention" if lt == "indexed_attention" else lt for lt in raw_layer_types]
         if len(ltypes) != int(hc.num_hidden_layers):
             raise ValueError(
                 f"HF layer_types length ({len(ltypes)}) does not match num_hidden_layers ({hc.num_hidden_layers})"
@@ -691,7 +698,11 @@ def convert_hf_to_block_exit_adapter(
         raise ValueError("HF models with o_proj bias are not supported yet")
     has_qkv_bias = first_attn.q_proj.bias is not None
     has_qk_norm = hasattr(first_attn, "q_norm") and first_attn.q_norm is not None
-    use_post_norms = hasattr(first_layer, "pre_feedforward_layernorm") and hasattr(
+    has_hc = hasattr(first_layer, "attn_hyper_connection") and hasattr(first_layer, "mlp_hyper_connection")
+    hc_count = int(getattr(hc, "hc_count", 1)) if has_hc else 1
+    if has_hc and hc_count < 1:
+        raise ValueError(f"Unsupported hc_count={hc_count} on hyper-connection model")
+    use_post_norms = (not has_hc) and hasattr(first_layer, "pre_feedforward_layernorm") and hasattr(
         first_layer, "post_feedforward_layernorm"
     )
 
@@ -766,6 +777,7 @@ def convert_hf_to_block_exit_adapter(
         rotary_dim=rotary_dim,
         attn_output_gate=attn_output_gate,
         layer_types=cfg_layer_types,
+        hc_count=hc_count,
         layer_sliding_windows=layer_sliding_windows,
         sink_tokens=sink_tokens,
         local_window=local_window,
@@ -784,10 +796,12 @@ def convert_hf_to_block_exit_adapter(
     backbone_dtype = ref_param.dtype
     device = ref_param.device
     is_quantized = hasattr(first_attn.q_proj.weight, "quant_state") or type(first_attn.q_proj).__name__ != "Linear"
-    reuse_backbone = bool(share_backbone or is_quantized or has_native_recurrent or is_moe)
+    reuse_backbone = bool(share_backbone or is_quantized or has_native_recurrent or is_moe or has_hc or has_indexed_attn)
 
     student = BlockExitArkGDNForCausalLM(cfg, defer_backbone=reuse_backbone).to(device=device, dtype=backbone_dtype)
     student._hf_text_config = hc
+    if has_indexed_attn and hasattr(inner, "rotary_emb"):
+        student._hf_rotary_emb = inner.rotary_emb
 
     # Promote ONLY the lightweight trainable side-adapter parameters to FP32 master weights!
     prefixes = BlockExitArkGDNLayer.adapter_param_prefixes()
@@ -813,17 +827,27 @@ def convert_hf_to_block_exit_adapter(
             student.embed_tokens.weight.copy_(inner.embed_tokens.weight.to(dtype=backbone_dtype))
             if not cfg.tie_word_embeddings:
                 student.lm_head.weight.copy_(hf_model.lm_head.weight.to(dtype=backbone_dtype))
-        _copy_rmsnorm(student.norm, inner.norm)
+        if has_hc:
+            if not hasattr(inner, "hyper_connection_mixer"):
+                raise ValueError("Hyper-connection HF model missing `hyper_connection_mixer`")
+            student.final_hc_mixer = inner.hyper_connection_mixer
+        else:
+            _copy_rmsnorm(student.norm, inner.norm)
 
-        for dst_block, src_layer in zip(student.layers, inner.layers):
-            _copy_rmsnorm(dst_block.attn_norm, src_layer.input_layernorm)
-            if use_post_norms:
-                assert dst_block.post_attn_norm is not None and dst_block.post_mlp_norm is not None
-                _copy_rmsnorm(dst_block.post_attn_norm, src_layer.post_attention_layernorm)
-                _copy_rmsnorm(dst_block.mlp_norm, src_layer.pre_feedforward_layernorm)
-                _copy_rmsnorm(dst_block.post_mlp_norm, src_layer.post_feedforward_layernorm)
+        for layer_idx, (dst_block, src_layer) in enumerate(zip(student.layers, inner.layers)):
+            if has_hc:
+                dst_block.ple = getattr(src_layer, "ple", None)
+                dst_block.attn_hc = src_layer.attn_hyper_connection
+                dst_block.mlp_hc = src_layer.mlp_hyper_connection
             else:
-                _copy_rmsnorm(dst_block.mlp_norm, src_layer.post_attention_layernorm)
+                _copy_rmsnorm(dst_block.attn_norm, src_layer.input_layernorm)
+                if use_post_norms:
+                    assert dst_block.post_attn_norm is not None and dst_block.post_mlp_norm is not None
+                    _copy_rmsnorm(dst_block.post_attn_norm, src_layer.post_attention_layernorm)
+                    _copy_rmsnorm(dst_block.mlp_norm, src_layer.pre_feedforward_layernorm)
+                    _copy_rmsnorm(dst_block.post_mlp_norm, src_layer.post_feedforward_layernorm)
+                else:
+                    _copy_rmsnorm(dst_block.mlp_norm, src_layer.post_attention_layernorm)
 
             dst_mix = dst_block.mixer
             if reuse_backbone:
@@ -838,6 +862,8 @@ def convert_hf_to_block_exit_adapter(
                 continue
 
             src_attn = src_layer.self_attn
+            if is_indexed_layer[layer_idx]:
+                dst_mix.native_teacher_attn = src_attn
             if reuse_backbone:
                 dst_mix.q_proj = src_attn.q_proj
                 dst_mix.k_proj = src_attn.k_proj
@@ -913,11 +939,19 @@ def stage1_block_exit_transfer(
 
         # Collect exact teacher trajectory once under no_grad
         h_ins: list[torch.Tensor | None] = []
+        teacher_ctx = None
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             x = student._embed(input_ids)
+            teacher_ctx = student._teacher_indexed_ctx(x, cache=None)
             for blk in student.layers:
-                h_ins.append(None if not blk.mixer.is_adapted else blk.attn_norm(x).detach())
-                x = blk(x, rotary=student._rotary_for_block(blk), force_routing="all_kv")
+                x, h_in = blk.forward_with_pre_attn(
+                    x,
+                    rotary=student._rotary_for_block(blk),
+                    force_routing="all_kv",
+                    input_ids=input_ids,
+                    teacher_indexed_ctx=teacher_ctx,
+                )
+                h_ins.append(None if not blk.mixer.is_adapted else h_in.detach())
 
         pos = torch.arange(T, device=device)
         dist = pos.unsqueeze(1) - pos.unsqueeze(0)
@@ -959,10 +993,25 @@ def stage1_block_exit_transfer(
                     k_rep = k_exp.repeat_interleave(G, dim=1)
                     v_rep = v_bh.repeat_interleave(G, dim=1)
 
-                    scores = (torch.matmul(q_exp.float(), k_rep.float().transpose(-2, -1)) * scale).masked_fill(
+                    scores_dense = (torch.matmul(q_exp.float(), k_rep.float().transpose(-2, -1)) * scale).masked_fill(
                         ~causal, -math.inf
                     )
-                    p_full = torch.softmax(scores, dim=-1)
+                    sel_mask: torch.Tensor | None = None
+                    if m.native_teacher_attn is not None and teacher_ctx is not None:
+                        t_pos_emb, t_comp_mask = teacher_ctx
+                        topk_idx = m.native_teacher_attn.indexer(
+                            hidden_states=h,
+                            position_embeddings=t_pos_emb,
+                            attention_mask=t_comp_mask,
+                            cache=None,
+                        )
+                        from transformers.masking_utils import build_selection_mask
+
+                        sel_mask = build_selection_mask(topk_idx, T).unsqueeze(1)
+                        scores_teacher = scores_dense.masked_fill(~sel_mask, -math.inf)
+                    else:
+                        scores_teacher = scores_dense
+                    p_full = torch.softmax(scores_teacher, dim=-1)
                     o_full = torch.matmul(p_full, v_rep.float())
 
                     # Oracle MAX block importance over queries strictly outside Sinks U Local(W)
@@ -1040,14 +1089,19 @@ def stage1_block_exit_transfer(
                     D_mask = causal.unsqueeze(0).unsqueeze(0) & (~E_mask)
                     has_D_mask = D_mask.sum(dim=-1) > 0
 
-                    scores_E = scores.masked_fill(~E_mask, -math.inf)
+                    scores_E = scores_dense.masked_fill(~E_mask, -math.inf)
                     lse_E = torch.logsumexp(scores_E, dim=-1)
                     o_E = torch.matmul(torch.softmax(scores_E, dim=-1), v_rep.float())
 
-                    scores_D = scores.masked_fill(~D_mask, -math.inf)
+                    D_teacher_mask = (D_mask & sel_mask) if sel_mask is not None else D_mask
+                    has_D_teacher = D_teacher_mask.sum(dim=-1) > 0
+                    scores_D = scores_teacher.masked_fill(~D_teacher_mask, -math.inf)
                     p_D = torch.where(
-                        has_D_mask.unsqueeze(-1),
-                        torch.softmax(torch.where(has_D_mask.unsqueeze(-1), scores_D, torch.zeros_like(scores_D)), dim=-1),
+                        has_D_teacher.unsqueeze(-1),
+                        torch.softmax(
+                            torch.where(has_D_teacher.unsqueeze(-1), scores_D, torch.zeros_like(scores_D)),
+                            dim=-1,
+                        ),
                         torch.zeros_like(scores_D),
                     )
                     o_D = torch.matmul(p_D, v_rep.float())
@@ -1071,8 +1125,12 @@ def stage1_block_exit_transfer(
 
                 err_D = (o_gdn_bh - o_D).pow(2).sum(dim=-1)
                 norm_D = o_D.pow(2).sum(dim=-1).clamp_min(1e-4)
-                has_any_D = bool(has_D_mask.any().item())
-                loss_g = (err_D[has_D_mask] / norm_D[has_D_mask]).mean() if has_any_D else h.new_zeros((), dtype=torch.float32)
+                has_any_D_teacher = bool(has_D_teacher.any().item())
+                loss_g = (
+                    (err_D[has_D_teacher] / norm_D[has_D_teacher]).mean()
+                    if has_any_D_teacher
+                    else h.new_zeros((), dtype=torch.float32)
+                )
 
                 s_gdn = _safe_linear(m.mass_proj, h).transpose(1, 2).float()
                 ms = F.softplus(m.raw_mass_scale).view(1, H_q, 1)
@@ -1083,13 +1141,14 @@ def stage1_block_exit_transfer(
                 o_merged = w_E.unsqueeze(-1) * o_E + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh
                 err_f = (o_merged - o_full).pow(2).sum(dim=-1)
                 norm_f = o_full.pow(2).sum(dim=-1).clamp_min(1e-4)
+                has_any_D = bool(has_D_mask.any().item())
                 loss_o = (err_f[has_D_mask] / norm_f[has_D_mask]).mean() if has_any_D else h.new_zeros((), dtype=torch.float32)
 
                 layer_loss = (0.3 * loss_r + 0.5 * loss_g + 2.0 * loss_o) / n_adapted
 
             layer_loss.backward()
             step_loss += float(layer_loss.item())
-            del scores, p_full, o_full, o_E, o_D, o_gdn, o_gdn_bh, o_merged, layer_loss
+            del scores_dense, scores_teacher, p_full, o_full, o_E, o_D, o_gdn, o_gdn_bh, o_merged, layer_loss
 
         torch.nn.utils.clip_grad_norm_(train_params, 1.0)
         opt.step()
@@ -1257,10 +1316,12 @@ def calibrate_block_exit_thresholds(
     H_q, H_kv, D = cfg.num_heads, cfg.num_kv_heads, cfg.head_dim
 
     xs_cpu: list[torch.Tensor] = []
+    ids_cpu: list[torch.Tensor] = []
     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
         for input_ids in batches:
             if input_ids.shape[1] <= S + W:
                 continue
+            ids_cpu.append(input_ids.cpu())
             xs_cpu.append(student._embed(input_ids.to(device)).cpu())
     if not xs_cpu:
         return 0.0
@@ -1275,11 +1336,12 @@ def calibrate_block_exit_thresholds(
         if m.is_adapted:
             layer_scores: list[torch.Tensor] = []
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                for x_cpu in xs_cpu:
+                for x_cpu, id_cpu in zip(xs_cpu, ids_cpu):
                     x = x_cpu.to(device)
+                    ids = id_cpu.to(device)
                     B, T, _ = x.shape
                     cos, sin = rot(T, offset=0, device=device)
-                    h = blk.attn_norm(x)
+                    h, _, _ = blk.pre_attn_input(x, input_ids=ids, cache=None)
                     q_raw, _ = m._project_q_and_gate(h)
                     k_raw, v_raw = m.k_proj(h), m.v_proj(h)
                     v = v_raw.view(B, T, H_kv, D)
@@ -1343,7 +1405,8 @@ def calibrate_block_exit_thresholds(
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             for idx in range(len(xs_cpu)):
                 x = xs_cpu[idx].to(device)
-                x = blk(x, rotary=rot, routing_policy="threshold", force_routing="learned")
+                ids = ids_cpu[idx].to(device)
+                x = blk(x, rotary=rot, routing_policy="threshold", force_routing="learned", input_ids=ids)
                 xs_cpu[idx] = x.cpu()
 
     return kept_total / max(cand_total, 1)
@@ -1372,6 +1435,7 @@ def export_side_adapter(
         or model.config.rotary_dim is not None
         or model.config.attn_output_gate
         or model.config.layer_types is not None
+        or model.config.hc_count != 1
     )
     meta["m3tis_adapter_version"] = 2 if is_v3_or_extended else 1
     if base_model_id is not None:
@@ -1418,14 +1482,20 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
     """Load an exported Block-Exit Ark-GDN side-adapter onto a converted frozen backbone."""
     ad_path = Path(adapter_dir)
     cfg_file = ad_path / "adapter_config.json"
-    if cfg_file.exists():
+    if not cfg_file.exists():
+        if model.config.hc_count != 1:
+            raise ValueError(
+                f"Side-adapter {ad_path} is missing adapter_config.json, which is required "
+                f"for multi-stream models (hc_count={model.config.hc_count})"
+            )
+    else:
         meta = json.loads(cfg_file.read_text())
         for key in ("sink_tokens", "local_window", "block_span"):
             if key in meta and int(meta[key]) != int(getattr(model.config, key)):
                 raise ValueError(
                     f"Side-adapter {key}={meta[key]} does not match model.config.{key}={getattr(model.config, key)}"
                 )
-        for key, legacy_default in (("rotary_dim", None), ("attn_output_gate", False), ("layer_types", None)):
+        for key, legacy_default in (("rotary_dim", None), ("attn_output_gate", False), ("layer_types", None), ("hc_count", 1)):
             val = meta.get(key, legacy_default)
             if val != getattr(model.config, key):
                 raise ValueError(
@@ -2090,6 +2160,84 @@ def _download_remote_shard(
     return sh_path, shard_tmp
 
 
+def _pack_int8_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-row INT8 pack for 2D frozen embedding tables `[Rows, Dim]`."""
+    if w.ndim != 2:
+        raise ValueError(f"Expected 2D embedding tensor [Rows, Dim], got {tuple(w.shape)}")
+    wf = w.float()
+    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-8)
+    q = torch.round(wf / scale).clamp(-127, 127).to(torch.int8)
+    return q.contiguous(), scale.to(torch.bfloat16).contiguous()
+
+
+class Int8FrozenEmbedding(nn.Module):
+    """Drop-in CPU-resident per-row INT8 replacement for huge frozen PLE n-gram tables."""
+
+    def __init__(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        super().__init__()
+        self.num_embeddings = int(num_embeddings)
+        self.embedding_dim = int(embedding_dim)
+        self.out_dtype = out_dtype
+        dev = torch.device(device)
+        self.register_buffer(
+            "q_weight",
+            torch.empty((self.num_embeddings, self.embedding_dim), dtype=torch.int8, device=dev),
+            persistent=False,
+        )
+        self.register_buffer(
+            "scale",
+            torch.empty((self.num_embeddings, 1), dtype=torch.bfloat16, device=dev),
+            persistent=False,
+        )
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.q_weight
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        q = F.embedding(input_ids, self.q_weight)
+        s = F.embedding(input_ids, self.scale)
+        return (q.float() * s.float()).to(self.out_dtype)
+
+
+def _is_no_placement_param(full_name: str, suffixes: tuple[str, ...]) -> bool:
+    return any(full_name == suf or full_name.endswith("." + suf) for suf in suffixes)
+
+
+def _move_block_preserving_cpu_embeds(blk: nn.Module, device: torch.device, no_place: tuple[str, ...]) -> None:
+    if not no_place:
+        blk.to(device)
+        return
+    saved: list[tuple[nn.Module, str, nn.Parameter]] = []
+    try:
+        for mod_name, mod in blk.named_modules():
+            for pname, p in list(mod.named_parameters(recurse=False)):
+                full = f"{mod_name}.{pname}" if mod_name else pname
+                if _is_no_placement_param(full, no_place):
+                    saved.append((mod, pname, p))
+                    setattr(mod, pname, None)
+        blk.to(device)
+        replacements = [
+            p
+            if p.device.type == "cpu"
+            else nn.Parameter(p.detach().to(device="cpu"), requires_grad=p.requires_grad)
+            for _, _, p in saved
+        ]
+    except BaseException:
+        for mod, pname, p in saved:
+            setattr(mod, pname, p)
+        raise
+    for (mod, pname, _), rep in zip(saved, replacements):
+        setattr(mod, pname, rep)
+
+
 @torch.no_grad()
 def quantize_moe_experts_int4(
     hf_model: nn.Module,
@@ -2101,7 +2249,8 @@ def quantize_moe_experts_int4(
     """Replace frozen 3D MoE `experts` blocks layer-by-layer with `Int4FrozenMoeExperts` on `device`.
 
     Moves the rest of the backbone (attention, linear_attention, norms, embeddings, lm_head)
-    to `device` in its original dtype (BF16/FP32). Returns the number of quantized MoE layers.
+    to `device` in its original dtype (BF16/FP32), while keeping `_no_placement_params`
+    (e.g. huge Qwen4Exp PLE n-gram tables) on CPU RAM. Returns the number of quantized MoE layers.
     """
     import gc
 
@@ -2117,6 +2266,7 @@ def quantize_moe_experts_int4(
         except Exception:
             pass
 
+    no_place = tuple(getattr(hf_model, "_no_placement_params", ()) or ())
     lm = hf_model.model.language_model if hasattr(hf_model.model, "language_model") else hf_model.model
     n_quant = 0
     for blk in lm.layers:
@@ -2138,12 +2288,15 @@ def quantize_moe_experts_int4(
             mlp.experts = q_exp
             del exp
             n_quant += 1
-        blk.to(device)
+        _move_block_preserving_cpu_embeds(blk, device, no_place)
         if device.type == "cuda" and (n_quant % 8 == 0):
             torch.cuda.empty_cache()
 
     lm.embed_tokens.to(device)
-    lm.norm.to(device)
+    if hasattr(lm, "norm"):
+        lm.norm.to(device)
+    if hasattr(lm, "hyper_connection_mixer"):
+        lm.hyper_connection_mixer.to(device)
     if hasattr(lm, "rotary_emb"):
         lm.rotary_emb.to(device)
     if hasattr(hf_model, "lm_head"):
@@ -2165,6 +2318,7 @@ def load_hf_moe_int4_streaming(
     moe_gpu_layers: int | None = None,
     evict_hf_shards: bool = False,
     expert_chunk: int = 32,
+    ple_int8: bool = False,
 ) -> tuple[nn.Module, int]:
     """Stream-load a HF 3D-MoE CausalLM shard-by-shard, quantizing experts to INT4.
 
@@ -2172,9 +2326,12 @@ def load_hf_moe_int4_streaming(
     when all experts stay on GPU). When `moe_gpu_layers` is set, the first `moe_gpu_layers` MoE
     layers live on `device` and the remaining MoE layers live in CPU RAM (pinned when `device`
     is CUDA, with pageable fallback), while attention, linear_attention, norms, embeddings, and
-    `lm_head` stay on `device` in `dtype`. When `evict_hf_shards` is True on remote HF Hub repos,
-    uncached `.safetensors` shards are staged in an exclusive per-shard temporary cache directory
-    and deleted immediately after streaming (leaving pre-existing shared HF cache files untouched).
+    `lm_head` stay on `device` in `dtype`. Huge `_no_placement_params` embedding tables (e.g.
+    Qwen4Exp PLE n-gram tables) stay on CPU RAM (BF16 by default, or per-row INT8 when
+    `ple_int8=True`), supporting both monolithic and `shard_0..N-1` checkpoints. When
+    `evict_hf_shards` is True on remote HF Hub repos, uncached `.safetensors` shards are staged
+    in an exclusive per-shard temporary cache directory and deleted immediately after streaming
+    (leaving pre-existing shared HF cache files untouched).
     """
     import gc
     import json
@@ -2200,6 +2357,8 @@ def load_hf_moe_int4_streaming(
         model = AutoModelForCausalLM.from_config(text_cfg)
 
     lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
+    no_place = tuple(getattr(model, "_no_placement_params", ()) or ())
+    split_ngram_parts = int(getattr(text_cfg, "split_ngram_parts", 1) or 1)
 
     # Replace 3D MoE experts with INT4 shells allocated on `device` (first `moe_gpu_layers`) or CPU RAM
     expert_shells: dict[str, tuple[Int4FrozenMoeExperts, str]] = {}
@@ -2255,26 +2414,62 @@ def load_hf_moe_int4_streaming(
     if n_quant == 0:
         raise ValueError(f"load_hf_moe_int4_streaming: no 3D MoE expert modules found in {model_id}")
 
-    # Materialize remaining compact non-expert parameters on `device`
+    # Keep huge `_no_placement_params` embedding tables (e.g. Qwen4Exp PLE n-gram table) on CPU RAM
+    cpu_embed_shells: dict[str, tuple[nn.Module, int, int, int]] = {}
+    if no_place:
+        for parent_name, parent_mod in list(model.named_modules()):
+            for child_name, child_mod in list(parent_mod.named_children()):
+                if not isinstance(child_mod, nn.Embedding):
+                    continue
+                mod_full = f"{parent_name}.{child_name}" if parent_name else child_name
+                w_key = f"{mod_full}.weight"
+                if not _is_no_placement_param(w_key, no_place):
+                    continue
+                n_rows, emb_dim = int(child_mod.num_embeddings), int(child_mod.embedding_dim)
+                if ple_int8:
+                    shell: nn.Module = Int8FrozenEmbedding(
+                        n_rows, emb_dim, out_dtype=dtype, device=torch.device("cpu")
+                    )
+                    setattr(parent_mod, child_name, shell)
+                else:
+                    child_mod.weight = nn.Parameter(
+                        torch.empty((n_rows, emb_dim), dtype=dtype, device="cpu"),
+                        requires_grad=False,
+                    )
+                    shell = child_mod
+                cpu_embed_shells[w_key] = (shell, n_rows, emb_dim, split_ngram_parts)
+
+    # Materialize remaining compact non-expert parameters and persistent buffers on `device`
     param_map: dict[str, nn.Parameter] = {}
+    buffer_map: dict[str, torch.Tensor] = {}
     for mod_name, mod in model.named_modules():
         for pname, p in list(mod.named_parameters(recurse=False)):
+            full_name = f"{mod_name}.{pname}" if mod_name else pname
+            if full_name in cpu_embed_shells:
+                continue
             if p.device.type == "meta":
-                full_name = f"{mod_name}.{pname}" if mod_name else pname
+                p_dev = torch.device("cpu") if _is_no_placement_param(full_name, no_place) else device
                 if p.dtype == torch.float32 and (full_name.endswith(".A_log") or full_name.endswith(".dt_bias")):
                     p_dtype = torch.float32
                 else:
                     p_dtype = dtype if p.is_floating_point() else p.dtype
                 new_p = nn.Parameter(
-                    torch.empty(p.shape, dtype=p_dtype, device=device),
+                    torch.empty(p.shape, dtype=p_dtype, device=p_dev),
                     requires_grad=False,
                 )
                 setattr(mod, pname, new_p)
                 param_map[full_name] = new_p
             else:
-                full_name = f"{mod_name}.{pname}" if mod_name else pname
                 p.requires_grad_(False)
                 param_map[full_name] = p
+        non_pers = getattr(mod, "_non_persistent_buffers_set", set())
+        for bname, buf in list(mod.named_buffers(recurse=False)):
+            if buf is None or bname in non_pers or buf.device.type != "meta":
+                continue
+            full_name = f"{mod_name}.{bname}" if mod_name else bname
+            new_b = torch.empty(buf.shape, dtype=buf.dtype, device=device)
+            mod.register_buffer(bname, new_b, persistent=True)
+            buffer_map[full_name] = new_b
 
     # Re-instantiate rotary_emb on real `device` so non-persistent `inv_freq` buffers are materialized
     if hasattr(lm, "rotary_emb"):
@@ -2287,8 +2482,11 @@ def load_hf_moe_int4_streaming(
     pinned_rev: str | None = None
     single_shard_tmp: str | None = None
     loaded_params: set[str] = set()
+    loaded_buffers: set[str] = set()
     loaded_experts: set[str] = set()
+    loaded_embeds: set[str] = set()
     split_seen: dict[tuple[int, str], set[int]] = defaultdict(set)
+    embed_shard_seen: dict[str, set[int]] = defaultdict(set)
 
     def _canonical_key(raw_key: str) -> str:
         if raw_key.startswith("model.language_model."):
@@ -2305,6 +2503,41 @@ def load_hf_moe_int4_streaming(
             if l_idx in layer_experts:
                 return l_idx, e_idx, parts[6]
         return None
+
+    def _parse_split_embed_key(ck: str) -> tuple[str, int] | None:
+        # Matches `...ngram_embedding.shard_{k}.weight` -> (`...ngram_embedding.weight`, k)
+        if not cpu_embed_shells or not ck.endswith(".weight") or ".shard_" not in ck:
+            return None
+        base, tail = ck.rsplit(".shard_", 1)
+        idx_str = tail[: -len(".weight")]
+        if not idx_str.isdigit():
+            return None
+        target_key = f"{base}.weight"
+        if target_key in cpu_embed_shells:
+            return target_key, int(idx_str)
+        return None
+
+    def _stream_embed_rows(
+        shell: nn.Module,
+        t_slice,
+        dst_row_start: int,
+        n_rows_part: int,
+        chunk_rows: int = 262_144,
+    ) -> None:
+        for r0 in range(0, n_rows_part, chunk_rows):
+            r1 = min(r0 + chunk_rows, n_rows_part)
+            chunk_t = t_slice[r0:r1]
+            if isinstance(shell, Int8FrozenEmbedding):
+                src_dev = chunk_t.to(device=device, non_blocking=False)
+                q_c, s_c = _pack_int8_rows(src_dev)
+                shell.q_weight[dst_row_start + r0 : dst_row_start + r1].copy_(q_c)
+                shell.scale[dst_row_start + r0 : dst_row_start + r1].copy_(s_c)
+                del src_dev, q_c, s_c
+            else:
+                shell.weight[dst_row_start + r0 : dst_row_start + r1].copy_(
+                    chunk_t.to(device="cpu", dtype=shell.weight.dtype)
+                )
+            del chunk_t
 
     try:
         if local_dir.is_dir():
@@ -2341,7 +2574,14 @@ def load_hf_moe_int4_streaming(
             pairs = []
             for raw_k in keys:
                 ck = _canonical_key(raw_k)
-                if ck in param_map or ck in expert_shells or _parse_split_expert_key(ck) is not None:
+                if (
+                    ck in param_map
+                    or ck in buffer_map
+                    or ck in expert_shells
+                    or ck in cpu_embed_shells
+                    or _parse_split_expert_key(ck) is not None
+                    or _parse_split_embed_key(ck) is not None
+                ):
                     pairs.append((raw_k, ck))
             if pairs:
                 needed_shards.append((sh, pairs))
@@ -2415,10 +2655,60 @@ def load_hf_moe_int4_streaming(
                                 loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.gate_up_proj")
                             if len(split_seen[(l_idx, "down_proj")]) == q_exp.num_experts:
                                 loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.down_proj")
+                        elif ck in cpu_embed_shells:
+                            if embed_shard_seen[ck]:
+                                raise ValueError(f"Checkpoint mixes monolithic and sharded embedding keys for {ck!r}")
+                            shell, n_rows, emb_dim, _ = cpu_embed_shells[ck]
+                            t_slice = f.get_slice(raw_k)
+                            t_shape = tuple(t_slice.get_shape())
+                            if t_shape != (n_rows, emb_dim):
+                                raise ValueError(
+                                    f"Embedding {raw_k!r} shape {t_shape} does not match expected {(n_rows, emb_dim)}"
+                                )
+                            _stream_embed_rows(shell, t_slice, 0, n_rows)
+                            del t_slice
+                            loaded_embeds.add(ck)
+                        elif (esp := _parse_split_embed_key(ck)) is not None:
+                            target_key, shard_part = esp
+                            if target_key in loaded_embeds and not embed_shard_seen[target_key]:
+                                raise ValueError(
+                                    f"Checkpoint mixes monolithic and sharded embedding keys for {target_key!r}"
+                                )
+                            shell, n_rows, emb_dim, n_parts = cpu_embed_shells[target_key]
+                            if not (0 <= shard_part < n_parts):
+                                raise ValueError(
+                                    f"Sharded embedding key {raw_k!r} has out-of-range shard index {shard_part} "
+                                    f"(expected 0 <= k < {n_parts})"
+                                )
+                            seen_e = embed_shard_seen[target_key]
+                            if shard_part in seen_e:
+                                raise ValueError(f"Duplicate sharded embedding key {raw_k!r}")
+                            if n_rows % n_parts != 0:
+                                raise ValueError(
+                                    f"Embedding {target_key!r} rows={n_rows} not divisible by split_ngram_parts={n_parts}"
+                                )
+                            part_rows = n_rows // n_parts
+                            t_slice = f.get_slice(raw_k)
+                            t_shape = tuple(t_slice.get_shape())
+                            if t_shape != (part_rows, emb_dim):
+                                raise ValueError(
+                                    f"Sharded embedding {raw_k!r} shape {t_shape} != expected {(part_rows, emb_dim)}"
+                                )
+                            _stream_embed_rows(shell, t_slice, shard_part * part_rows, part_rows)
+                            del t_slice
+                            seen_e.add(shard_part)
+                            if len(seen_e) == n_parts:
+                                loaded_embeds.add(target_key)
+                        elif ck in buffer_map:
+                            buf = buffer_map[ck]
+                            t = f.get_tensor(raw_k)
+                            buf.copy_(t.to(device=buf.device, dtype=buf.dtype))
+                            del t
+                            loaded_buffers.add(ck)
                         else:
                             p = param_map[ck]
                             t = f.get_tensor(raw_k)
-                            p.copy_(t.to(device=device, dtype=p.dtype))
+                            p.copy_(t.to(device=p.device, dtype=p.dtype))
                             del t
                             loaded_params.add(ck)
                 shard_ok = True
@@ -2438,13 +2728,23 @@ def load_hf_moe_int4_streaming(
         loaded_params.add("lm_head.weight")
 
     missing_p = sorted(set(param_map.keys()) - loaded_params)
+    missing_b = sorted(set(buffer_map.keys()) - loaded_buffers)
     missing_e = sorted(set(expert_shells.keys()) - loaded_experts)
-    if missing_p or missing_e:
+    missing_emb = sorted(set(cpu_embed_shells.keys()) - loaded_embeds)
+    if missing_p or missing_b or missing_e or missing_emb:
         raise RuntimeError(
-            f"Streaming INT4 MoE load missing {len(missing_p)} params ({missing_p[:5]}) "
-            f"and {len(missing_e)} expert tensors ({missing_e[:5]})"
+            f"Streaming INT4 MoE load missing {len(missing_p)} params ({missing_p[:5]}), "
+            f"{len(missing_b)} buffers ({missing_b[:5]}), "
+            f"{len(missing_e)} expert tensors ({missing_e[:5]}), "
+            f"and {len(missing_emb)} CPU embeddings ({missing_emb[:5]})"
         )
 
+    if cpu_embed_shells:
+        mode = "INT8" if ple_int8 else str(dtype).replace("torch.", "")
+        print(
+            f"  [moe-int4] kept {len(cpu_embed_shells)} CPU-resident embedding table(s) ({mode}).",
+            flush=True,
+        )
     if n_cpu_layers > 0:
         print(
             f"  [moe-int4] placement: {n_gpu_layers} MoE layers on {device}, "

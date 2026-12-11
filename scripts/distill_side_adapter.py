@@ -329,6 +329,7 @@ def _validate_resume_state(
     router_hnov_scale: float | None = None,
     load_in_4bit: bool | None = None,
     moe_int4: bool | None = None,
+    ple_int8: bool | None = None,
     peft_lora: str | None = None,
     peft_lora_sha256: str | None = None,
     peft_lora_revision: str | None = None,
@@ -360,6 +361,8 @@ def _validate_resume_state(
         checks.append(("load_in_4bit", bool(load_in_4bit)))
     if moe_int4 is not None:
         checks.append(("moe_int4", bool(moe_int4)))
+    if ple_int8 is not None:
+        checks.append(("ple_int8", bool(ple_int8)))
     if "peft_lora" in saved or peft_lora is not None:
         prev_lora = saved.get("peft_lora", None)
         if prev_lora != peft_lora:
@@ -421,13 +424,15 @@ def _validate_resume_state(
     for key, cur_val in checks:
         if key not in saved or saved[key] is None:
             if (
-                key in ("load_in_4bit", "moe_int4")
+                key in ("load_in_4bit", "moe_int4", "ple_int8")
                 and report_matches
                 and legacy_report is not None
                 and key in legacy_report
                 and legacy_report[key] is not None
             ):
                 prev_val = bool(legacy_report[key])
+            elif key == "ple_int8":
+                prev_val = False
             else:
                 continue
         else:
@@ -472,6 +477,7 @@ def _load_hf_teacher(
     moe_int4: bool = False,
     moe_gpu_layers: int | None = None,
     evict_hf_shards: bool = False,
+    ple_int8: bool = False,
     peft_lora: str | None = None,
     peft_lora_revision: str | None = None,
     peft_lora_sha256: str | None = None,
@@ -487,6 +493,8 @@ def _load_hf_teacher(
         raise ValueError("--moe-int4-gpu-layers requires --moe-int4")
     if not moe_int4 and evict_hf_shards:
         raise ValueError("--evict-hf-shards requires --moe-int4")
+    if not moe_int4 and ple_int8:
+        raise ValueError("--ple-int8 requires --moe-int4")
 
     if moe_int4:
         target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -497,6 +505,7 @@ def _load_hf_teacher(
             group_size=32,
             moe_gpu_layers=moe_gpu_layers,
             evict_hf_shards=evict_hf_shards,
+            ple_int8=ple_int8,
         )
         print(
             f"Stream-loaded {model_id} and quantized {n_q} frozen 3D MoE expert layers to symmetric INT4 (gs=32) on {target_dev}.",
@@ -641,6 +650,11 @@ def main() -> None:
         help="With --moe-int4 on remote HF repos, stage each uncached safetensors shard in an exclusive temp cache dir and delete it immediately after streaming",
     )
     p.add_argument(
+        "--ple-int8",
+        action="store_true",
+        help="With --moe-int4 on Qwen4Exp PLE models, quantize CPU-resident PLE n-gram tables to per-row INT8 (halves 95 GiB -> 48 GiB CPU RAM)",
+    )
+    p.add_argument(
         "--peft-lora",
         default=None,
         help="Optional HF repo or local dir of a PEFT LoRA adapter to merge (or wrap on 4-bit) into the frozen teacher before distillation",
@@ -707,6 +721,8 @@ def main() -> None:
             raise ValueError(f"--moe-int4-gpu-layers must be >= 0, got {args.moe_int4_gpu_layers}")
     if args.evict_hf_shards and not args.moe_int4:
         raise ValueError("--evict-hf-shards requires --moe-int4")
+    if args.ple_int8 and not args.moe_int4:
+        raise ValueError("--ple-int8 requires --moe-int4")
     if args.peft_lora is not None and not args.peft_lora.strip():
         raise ValueError("--peft-lora cannot be blank")
     raw_peft_lora = args.peft_lora.strip() if args.peft_lora is not None else None
@@ -762,6 +778,7 @@ def main() -> None:
                 router_hnov_scale=router_hnov_scale,
                 load_in_4bit=args.load_in_4bit,
                 moe_int4=args.moe_int4,
+                ple_int8=args.ple_int8,
                 peft_lora=None,
                 adapter_config=ad_cfg_resume,
                 legacy_report=legacy_report,
@@ -812,6 +829,7 @@ def main() -> None:
             router_hnov_scale=router_hnov_scale,
             load_in_4bit=args.load_in_4bit,
             moe_int4=args.moe_int4,
+            ple_int8=args.ple_int8,
             peft_lora=peft_lora,
             peft_lora_sha256=peft_lora_sha256,
             peft_lora_revision=peft_lora_revision,
@@ -835,6 +853,7 @@ def main() -> None:
         moe_int4=args.moe_int4,
         moe_gpu_layers=args.moe_int4_gpu_layers,
         evict_hf_shards=args.evict_hf_shards,
+        ple_int8=args.ple_int8,
         peft_lora=peft_lora,
         peft_lora_revision=peft_lora_revision,
         peft_lora_sha256=peft_lora_sha256,
@@ -1030,6 +1049,7 @@ def main() -> None:
                 "grad_accum": args.grad_accum,
                 "load_in_4bit": bool(args.load_in_4bit),
                 "moe_int4": bool(args.moe_int4),
+                "ple_int8": bool(args.ple_int8),
                 "peft_lora": peft_lora,
                 "peft_lora_sha256": peft_lora_sha256,
                 "peft_lora_revision": peft_lora_revision,
@@ -1124,6 +1144,7 @@ def main() -> None:
             "grad_accum": args.grad_accum,
             "load_in_4bit": bool(args.load_in_4bit),
             "moe_int4": bool(args.moe_int4),
+            "ple_int8": bool(args.ple_int8),
             "peft_lora": peft_lora,
             "peft_lora_sha256": peft_lora_sha256,
             "peft_lora_revision": peft_lora_revision,
@@ -1156,6 +1177,7 @@ def main() -> None:
         "load_in_4bit": args.load_in_4bit,
         "moe_int4": args.moe_int4,
         "moe_int4_gpu_layers": args.moe_int4_gpu_layers,
+        "ple_int8": args.ple_int8,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,

@@ -280,6 +280,11 @@ def main() -> None:
         action="store_true",
         help="With --moe-int4 on remote HF repos, stage each uncached safetensors shard in an exclusive temp cache dir and delete it immediately after streaming",
     )
+    p.add_argument(
+        "--ple-int8",
+        action="store_true",
+        help="With --moe-int4 on Qwen4Exp PLE models, quantize CPU-resident PLE n-gram tables to per-row INT8",
+    )
     p.add_argument("--peft-lora", default=None, help="Optional PEFT LoRA repo or local dir (defaults to adapter_config.json peft_lora if present)")
     p.add_argument("--no-peft-lora", action="store_true", help="Ignore adapter_config.json peft_lora and evaluate on the unmodified base model")
     p.add_argument("--out", default=None, help="Optional JSON output path")
@@ -294,6 +299,8 @@ def main() -> None:
             raise ValueError(f"--moe-int4-gpu-layers must be >= 0, got {args.moe_int4_gpu_layers}")
     if args.evict_hf_shards and not args.moe_int4:
         raise ValueError("--evict-hf-shards requires --moe-int4")
+    if args.ple_int8 and not args.moe_int4:
+        raise ValueError("--ple-int8 requires --moe-int4")
 
     ad_dir = Path(args.adapter_dir)
     ad_cfg = json.loads((ad_dir / "adapter_config.json").read_text())
@@ -333,6 +340,7 @@ def main() -> None:
         moe_int4=args.moe_int4,
         moe_gpu_layers=args.moe_int4_gpu_layers,
         evict_hf_shards=args.evict_hf_shards,
+        ple_int8=args.ple_int8,
         peft_lora=peft_lora,
         peft_lora_revision=peft_lora_revision,
         peft_lora_sha256=peft_lora_sha256,

@@ -330,8 +330,11 @@ class BlockExitConfig:
     rotary_dim: int | None = None
     attn_output_gate: bool = False
     layer_types: list[str] | None = None  # e.g. ["linear_attention", ..., "full_attention"]
+    hc_count: int = 1  # > 1 for multi-stream Hyper-Connections (e.g. Qwen4Exp hc_count=4)
 
     def __post_init__(self) -> None:
+        if self.hc_count < 1:
+            raise ValueError(f"hc_count must be >= 1, got {self.hc_count}")
         if self.num_heads % self.num_kv_heads != 0:
             raise ValueError("num_heads must be divisible by num_kv_heads")
         if self.block_span < 1:
@@ -504,24 +507,45 @@ class BlockExitLayerCache:
         return sink_bytes + ring_bytes + self.global_kv.allocated_bytes() + gdn_bytes + stats_bytes
 
 
-def _hf_cache_bytes(hf_cache: object | None) -> int:
+def _hf_cache_bytes(hf_cache: object | None) -> tuple[int, int]:
+    """Return `(native_recurrent_bytes, native_indexed_kv_bytes)` for an HF `DynamicCache`."""
     if hf_cache is None:
-        return 0
-    total = 0
+        return 0, 0
+    rec_total = 0
+    idx_total = 0
     seen: set[int] = set()
+
+    def _add(val: object) -> int:
+        n = 0
+        if isinstance(val, torch.Tensor):
+            if id(val) not in seen:
+                seen.add(id(val))
+                n += val.numel() * val.element_size()
+        elif isinstance(val, dict):
+            for t in val.values():
+                if isinstance(t, torch.Tensor) and id(t) not in seen:
+                    seen.add(id(t))
+                    n += t.numel() * t.element_size()
+        elif isinstance(val, (list, tuple)):
+            for t in val:
+                if isinstance(t, torch.Tensor) and id(t) not in seen:
+                    seen.add(id(t))
+                    n += t.numel() * t.element_size()
+        return n
+
     for layer in getattr(hf_cache, "layers", ()):
         for attr in ("conv_states", "recurrent_states", "conv_state", "recurrent_state"):
-            val = getattr(layer, attr, None)
-            if isinstance(val, torch.Tensor):
-                if id(val) not in seen:
-                    seen.add(id(val))
-                    total += val.numel() * val.element_size()
-            elif isinstance(val, dict):
-                for t in val.values():
-                    if isinstance(t, torch.Tensor) and id(t) not in seen:
-                        seen.add(id(t))
-                        total += t.numel() * t.element_size()
-    return total
+            rec_total += _add(getattr(layer, attr, None))
+        for attr in (
+            "keys",
+            "values",
+            "compressed_states",
+            "compression_tails",
+            "compressed_state",
+            "compression_tail",
+        ):
+            idx_total += _add(getattr(layer, attr, None))
+    return rec_total, idx_total
 
 
 class BlockExitArkCache:
@@ -545,10 +569,13 @@ class BlockExitArkCache:
         sws = config.layer_sliding_windows
         ltypes = config.layer_types
         has_native_rec = ltypes is not None and any(lt == "linear_attention" for lt in ltypes)
-        if has_native_rec:
+        has_ple = bool(getattr(hf_text_config, "ple_layer_ids", None)) if hf_text_config is not None else False
+        raw_hf_ltypes = getattr(hf_text_config, "layer_types", None) if hf_text_config is not None else None
+        has_indexed = raw_hf_ltypes is not None and any(lt == "indexed_attention" for lt in raw_hf_ltypes)
+        if has_native_rec or has_ple or has_indexed:
             if hf_text_config is None:
                 raise ValueError(
-                    "BlockExitArkCache requires `hf_text_config` for models with native linear_attention layers"
+                    "BlockExitArkCache requires `hf_text_config` for models with native linear_attention, indexed_attention, or PLE layers"
                 )
             from transformers.cache_utils import DynamicCache
 
@@ -570,8 +597,8 @@ class BlockExitArkCache:
         ]
 
     def memory_stats(self) -> dict[str, float]:
-        native_rec_b = _hf_cache_bytes(self.hf_cache)
-        total_b = sum(lc.allocated_bytes() for lc in self.layers) + native_rec_b
+        native_rec_b, native_idx_b = _hf_cache_bytes(self.hf_cache)
+        total_b = sum(lc.allocated_bytes() for lc in self.layers) + native_rec_b + native_idx_b
         global_kv_b = sum(lc.global_kv.allocated_bytes() for lc in self.layers if lc.global_kv is not None)
         gdn_b = sum(
             lc.gdn_state.numel() * lc.gdn_state.element_size()
@@ -633,6 +660,7 @@ class BlockExitArkGDNLayer(nn.Module):
         layer_type = config.layer_types[layer_idx] if config.layer_types is not None else None
         self.is_native_recurrent = layer_type == "linear_attention"
         self.is_sliding_only = (self.sliding_window is not None) and not self.is_native_recurrent
+        self.native_teacher_attn: nn.Module | None = None
 
         if self.is_native_recurrent:
             # Frozen native linear-attention / GDN layer (e.g. Qwen3.5 / Ornith): delegate verbatim to HF module
@@ -1092,6 +1120,7 @@ class BlockExitArkGDNLayer(nn.Module):
         routing_policy: RoutingPolicy = "threshold",
         global_kv_budget: float | None = None,
         force_routing: BlockExitForceRouting = "learned",
+        teacher_indexed_ctx: tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
         offset = cache.seq_len if cache is not None else 0
@@ -1103,6 +1132,19 @@ class BlockExitArkGDNLayer(nn.Module):
             # Pass (hidden_states, cache) positionally for compatibility with both
             # transformers 5.8.x (`cache_params`) and 5.27+ (`cache`).
             return self.native_recurrent(x, hf_cache)
+
+        if force_routing == "all_kv" and self.native_teacher_attn is not None:
+            if teacher_indexed_ctx is None:
+                raise ValueError("native_teacher_attn requires teacher_indexed_ctx for force_routing='all_kv'")
+            pos_emb, comp_mask = teacher_indexed_ctx
+            hf_cache = cache.hf_cache if cache is not None else None
+            out, _ = self.native_teacher_attn(
+                hidden_states=x,
+                position_embeddings=pos_emb,
+                attention_mask=comp_mask,
+                cache=hf_cache,
+            )
+            return out
 
         lc = cache.layers[self.layer_idx] if cache is not None else None
         if lc is not None and offset > 0 and T == 1:
@@ -1374,6 +1416,73 @@ class BlockExitArkGDNBlock(nn.Module):
         self.post_mlp_norm = (
             RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if config.use_post_norms else None
         )
+        # Optional frozen HF Hyper-Connections + Per-Layer Embedding (e.g. Qwen4Exp)
+        self.ple: nn.Module | None = None
+        self.attn_hc: nn.Module | None = None
+        self.mlp_hc: nn.Module | None = None
+
+    def pre_attn_input(
+        self,
+        x: torch.Tensor,
+        *,
+        input_ids: torch.Tensor | None = None,
+        cache: BlockExitArkCache | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Compute normalized attention input `h` (plus optional HC residual/injection tensors)."""
+        if self.ple is not None:
+            if input_ids is None:
+                raise ValueError("Block with Per-Layer Embedding (PLE) requires `input_ids`")
+            hf_cache = cache.hf_cache if cache is not None else None
+            x = x + self.ple(x, input_ids, hf_cache)
+        if self.attn_hc is not None:
+            h, hyper_input, injection_weights = self.attn_hc(x)
+            return h, hyper_input, injection_weights
+        return self.attn_norm(x), None, None
+
+    def forward_with_pre_attn(
+        self,
+        x: torch.Tensor,
+        *,
+        rotary: RotaryEmbedding,
+        cache: BlockExitArkCache | None = None,
+        routing_policy: RoutingPolicy = "threshold",
+        global_kv_budget: float | None = None,
+        force_routing: BlockExitForceRouting = "learned",
+        input_ids: torch.Tensor | None = None,
+        teacher_indexed_ctx: tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h, hyper_input, injection_weights = self.pre_attn_input(x, input_ids=input_ids, cache=cache)
+        attn_out = self.mixer(
+            h,
+            rotary=rotary,
+            cache=cache,
+            routing_policy=routing_policy,
+            global_kv_budget=global_kv_budget,
+            force_routing=force_routing,
+            teacher_indexed_ctx=teacher_indexed_ctx,
+        )
+        if self.attn_hc is not None:
+            assert hyper_input is not None and injection_weights is not None and self.mlp_hc is not None
+            injection = attn_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+            x = hyper_input + injection.flatten(-2)
+            mlp_in, mlp_hyper, mlp_inj = self.mlp_hc(x)
+            mlp_out = self.mlp(mlp_in)
+            if isinstance(mlp_out, tuple):
+                mlp_out = mlp_out[0]
+            mlp_injection = mlp_out.unsqueeze(-2) * mlp_inj.unsqueeze(-1)
+            x = mlp_hyper + mlp_injection.flatten(-2)
+            return x, h
+
+        if self.post_attn_norm is not None:
+            attn_out = self.post_attn_norm(attn_out)
+        x = x + attn_out
+        mlp_out = self.mlp(self.mlp_norm(x))
+        if isinstance(mlp_out, tuple):
+            mlp_out = mlp_out[0]
+        if self.post_mlp_norm is not None:
+            mlp_out = self.post_mlp_norm(mlp_out)
+        x = x + mlp_out
+        return x, h
 
     def forward(
         self,
@@ -1384,25 +1493,20 @@ class BlockExitArkGDNBlock(nn.Module):
         routing_policy: RoutingPolicy = "threshold",
         global_kv_budget: float | None = None,
         force_routing: BlockExitForceRouting = "learned",
+        input_ids: torch.Tensor | None = None,
+        teacher_indexed_ctx: tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        attn_out = self.mixer(
-            self.attn_norm(x),
+        x_next, _ = self.forward_with_pre_attn(
+            x,
             rotary=rotary,
             cache=cache,
             routing_policy=routing_policy,
             global_kv_budget=global_kv_budget,
             force_routing=force_routing,
+            input_ids=input_ids,
+            teacher_indexed_ctx=teacher_indexed_ctx,
         )
-        if self.post_attn_norm is not None:
-            attn_out = self.post_attn_norm(attn_out)
-        x = x + attn_out
-        mlp_out = self.mlp(self.mlp_norm(x))
-        if isinstance(mlp_out, tuple):
-            mlp_out = mlp_out[0]
-        if self.post_mlp_norm is not None:
-            mlp_out = self.post_mlp_norm(mlp_out)
-        x = x + mlp_out
-        return x
+        return x_next
 
 
 class BlockExitArkGDNForCausalLM(nn.Module):
@@ -1429,6 +1533,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             [BlockExitArkGDNBlock(config, i, defer_backbone=defer_backbone) for i in range(config.num_hidden_layers)]
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.final_hc_mixer: nn.Module | None = None
         self.lm_head: nn.Module = (
             nn.Identity() if defer_backbone else nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         )
@@ -1437,11 +1542,37 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         self.register_buffer("_embed_scale", torch.tensor(float(config.embed_scale), dtype=torch.float32), persistent=False)
         self.gradient_checkpointing: bool = False
         self._hf_text_config: object | None = None
+        self._hf_rotary_emb: nn.Module | None = None
+
+    def _teacher_indexed_ctx(
+        self,
+        x: torch.Tensor,
+        *,
+        cache: BlockExitArkCache | None = None,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None:
+        if self._hf_rotary_emb is None or self._hf_text_config is None:
+            return None
+        B, T = x.shape[0], x.shape[1]
+        offset = cache.seq_len if cache is not None else 0
+        pos_ids = (torch.arange(T, device=x.device) + offset).view(1, 1, -1).expand(3, B, -1)
+        pos_emb = self._hf_rotary_emb(x, pos_ids)
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import create_compression_mask
+
+        hf_cache = cache.hf_cache if cache is not None else None
+        comp_mask = create_compression_mask(
+            config=self._hf_text_config,
+            inputs_embeds=x[:, :, :1],
+            attention_mask=None,
+            cache=hf_cache,
+        )
+        return pos_emb, comp_mask
 
     def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         if self.config.embed_scale != 1.0:
             x = x * self._embed_scale.to(dtype=x.dtype)
+        if self.config.hc_count > 1:
+            x = x.repeat(1, 1, self.config.hc_count)
         return x
 
     def _rotary_for_block(self, blk: BlockExitArkGDNBlock) -> RotaryEmbedding:
@@ -1520,6 +1651,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                     f"Single-token cached decode requires routing_policy='threshold', got {routing_policy!r}"
                 )
         x = self._embed(input_ids)
+        teacher_ctx = self._teacher_indexed_ctx(x, cache=cache) if force_routing == "all_kv" else None
         use_ckpt = self.training and self.gradient_checkpointing and cache is None and torch.is_grad_enabled()
         for blk in self.layers:
             rot = self._rotary_for_block(blk)
@@ -1532,6 +1664,8 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                         routing_policy=routing_policy,
                         global_kv_budget=global_kv_budget,
                         force_routing=force_routing,
+                        input_ids=input_ids,
+                        teacher_indexed_ctx=teacher_ctx,
                     ),
                     x,
                     use_reentrant=False,
@@ -1544,12 +1678,15 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                     routing_policy=routing_policy,
                     global_kv_budget=global_kv_budget,
                     force_routing=force_routing,
+                    input_ids=input_ids,
+                    teacher_indexed_ctx=teacher_ctx,
                 )
         if cache is not None:
             cache.seq_len += input_ids.shape[1]
         if last_only:
             x = x[:, -1:, :]
-        return self.lm_head(self.norm(x))
+        x_final = self.final_hc_mixer(x) if self.final_hc_mixer is not None else self.norm(x)
+        return self.lm_head(x_final)
 
     @torch.no_grad()
     def generate(

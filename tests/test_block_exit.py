@@ -2963,8 +2963,484 @@ def test_moe_int4_offload_and_evict_cli_validation(tmp_path) -> None:
             [sys.executable, str(repo_root / "scripts" / "eval_long_context.py"), "--adapter-dir", str(ad_dir), "--evict-hf-shards"],
             "--evict-hf-shards requires --moe-int4",
         ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "distill_side_adapter.py"), "--model", "dummy/m", "--ple-int8"],
+            "--ple-int8 requires --moe-int4",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "eval_long_context.py"), "--adapter-dir", str(ad_dir), "--ple-int8"],
+            "--ple-int8 requires --moe-int4",
+        ),
     ]
     for cmd, expected in cases:
         res = subprocess.run(cmd, capture_output=True, text=True)
         assert res.returncode != 0, f"Expected failure for {cmd}"
         assert expected in (res.stderr + res.stdout), f"Expected {expected!r} in output:\n{res.stderr}\n{res.stdout}"
+
+
+def _make_tiny_qwen4_exp(*, indexer_budget: int = 2048):
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForCausalLM
+
+    torch.manual_seed(17)
+    cfg = Qwen4ExpTextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_value_head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        hc_count=4,
+        hc_lowrank=16,
+        ple_layer_ids=[2],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=4,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=64,
+        make_ngram_vocab_size_divisible_by=8,
+        split_ngram_parts=4,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=16,
+        indexer_budget=indexer_budget,
+        indexer_compress_ratio=4,
+        partial_rotary_factor=0.25,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 10_000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [1, 1, 2],
+        },
+        eos_token_id=1,
+        bos_token_id=1,
+        tie_word_embeddings=False,
+    )
+    model = Qwen4ExpForCausalLM(cfg).eval()
+    # Non-zero init for PLE conv1d so PLE path exerts non-trivial influence on residual streams
+    with torch.no_grad():
+        model.model.layers[1].ple.conv1d.weight.normal_(0.0, 0.05)
+    return cfg, model
+
+
+def test_qwen4_exp_step0_parity_distill_export_and_streaming(tmp_path) -> None:
+    """Qwen4Exp (4-stream HC + PLE + 3:1 GDN/Attn MoE): step-0 parity, S1+S3+calibrate, export/load, and streaming decode parity."""
+    import json
+
+    cfg, hf_model = _make_tiny_qwen4_exp()
+    student = convert_hf_to_block_exit_adapter(
+        hf_model,
+        sink_tokens=4,
+        local_window=16,
+        block_span=4,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=8,
+        gdn_k_lora_rank=8,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+        share_backbone=True,
+    )
+    assert student.config.hc_count == 4
+    assert student.config.rotary_dim == 8
+    assert student.config.attn_output_gate is True
+    assert student.final_hc_mixer is hf_model.model.hyper_connection_mixer
+    assert student.layers[1].ple is hf_model.model.layers[1].ple
+
+    # 1. Freeze backbone: ONLY layer 3 Block-Exit adapter params are trainable
+    trainable_names = [n for n, p in student.named_parameters() if p.requires_grad]
+    assert trainable_names and all(n.startswith("layers.3.mixer.") for n in trainable_names)
+    assert not any("ple" in n or "hc" in n or "linear_attn" in n or "mlp" in n for n in trainable_names)
+
+    # 2. Step-0 exact parity vs untouched HF Qwen4ExpForCausalLM (T <= indexer_budget)
+    torch.manual_seed(99)
+    ids = torch.randint(2, 200, (1, 40))
+    with torch.no_grad():
+        t_logits = hf_model(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+    max_diff = (t_logits - s_logits).abs().max().item()
+    assert max_diff < 1e-4, f"Qwen4Exp step-0 all_kv max_diff={max_diff}"
+    assert torch.equal(t_logits.argmax(dim=-1), s_logits.argmax(dim=-1))
+
+    # 3. Stage 1 + Stage 3 (with gradient checkpointing) + streaming calibration
+    batches = [torch.randint(2, 200, (1, 48)) for _ in range(4)]
+    m1 = stage1_block_exit_transfer(student, batches[:2], lr=5e-3, max_steps=2)
+    assert m1.steps == 2 and m1.end_loss == m1.end_loss
+
+    student.set_gradient_checkpointing(True)
+    m3 = stage3_block_exit_kl_recovery(student, batches[:2], teacher=None, lr=2e-3, max_steps=1, grad_accum=2)
+    student.set_gradient_checkpointing(False)
+    assert m3.steps == 1 and m3.end_loss >= 0.0
+
+    cal_frac = calibrate_block_exit_thresholds(student, batches[2:], target_global_kv_budget=0.25)
+    assert 0.0 <= cal_frac <= 1.0
+
+    # 4. Export + reload roundtrip & hc_count mismatch validation
+    out_dir = tmp_path / "qwen4_adapter"
+    export_side_adapter(student, out_dir, weight_dtype=torch.float32, base_model_id="org/tiny-qwen4")
+    meta = json.loads((out_dir / "adapter_config.json").read_text())
+    assert meta["m3tis_adapter_version"] == 2
+    assert meta["hc_count"] == 4
+
+    student2 = convert_hf_to_block_exit_adapter(
+        hf_model,
+        sink_tokens=4,
+        local_window=16,
+        block_span=4,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=8,
+        gdn_k_lora_rank=8,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+        share_backbone=True,
+    )
+    load_side_adapter(student2, out_dir)
+    for k, v in student.adapter_state_dict().items():
+        assert torch.allclose(v, student2.adapter_state_dict()[k], atol=1e-6)
+
+    bad_cfg = dict(meta, hc_count=1)
+    bad_dir = tmp_path / "bad_hc"
+    bad_dir.mkdir()
+    (bad_dir / "adapter_config.json").write_text(json.dumps(bad_cfg))
+    (bad_dir / "ark_gdn_adapter.safetensors").write_bytes((out_dir / "ark_gdn_adapter.safetensors").read_bytes())
+    with pytest.raises(ValueError, match="hc_count"):
+        load_side_adapter(student2, bad_dir)
+
+    # Missing adapter_config.json must be rejected for multi-stream models (hc_count > 1)
+    no_cfg_dir = tmp_path / "no_cfg_qwen4"
+    no_cfg_dir.mkdir()
+    (no_cfg_dir / "ark_gdn_adapter.safetensors").write_bytes((out_dir / "ark_gdn_adapter.safetensors").read_bytes())
+    with pytest.raises(ValueError, match="adapter_config.json"):
+        load_side_adapter(student2, no_cfg_dir)
+
+    # Legacy single-stream model (hc_count == 1) still loads without adapter_config.json
+    legacy_cfg = BlockExitConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        sink_tokens=2,
+        local_window=8,
+        block_span=4,
+        gdn_q_lora_rank=4,
+        gdn_k_lora_rank=4,
+        gdn_v_lora_rank=4,
+        kv_block_size=4,
+    )
+    legacy_m1 = BlockExitArkGDNForCausalLM(legacy_cfg)
+    legacy_m2 = BlockExitArkGDNForCausalLM(legacy_cfg)
+    legacy_dir = tmp_path / "legacy_no_cfg"
+    export_side_adapter(legacy_m1, legacy_dir, weight_dtype=torch.float32)
+    (legacy_dir / "adapter_config.json").unlink()
+    load_side_adapter(legacy_m2, legacy_dir)
+    for k, v in legacy_m1.adapter_state_dict().items():
+        assert torch.allclose(v, legacy_m2.adapter_state_dict()[k], atol=1e-6)
+
+    # 5. Exact prefill == autoregressive single-token decode parity (including PLE conv + n-gram history + linear_attn!)
+    student.eval()
+    seq = torch.randint(2, 200, (1, 44))
+    with torch.no_grad():
+        full_learned = student(seq, routing_policy="threshold", force_routing="learned")
+        cache = student.create_cache(1, dtype=torch.float32, device=seq.device)
+        pre_l = student(seq[:, :36], cache=cache, routing_policy="threshold", force_routing="learned")
+        dec_ls = [pre_l]
+        for t in range(36, seq.shape[1]):
+            dec_ls.append(student(seq[:, t : t + 1], cache=cache, routing_policy="threshold", force_routing="learned"))
+        stream_learned = torch.cat(dec_ls, dim=1)
+        stats = cache.memory_stats()
+    assert stats["native_recurrent_state_mib"] > 0.0
+    diff_stream = (full_learned - stream_learned).abs().max().item()
+    assert diff_stream < 1e-4, f"Qwen4Exp prefill vs streaming decode max_diff={diff_stream}"
+
+
+def test_qwen4_exp_streaming_int4_moe_and_sharded_ple(tmp_path) -> None:
+    """load_hf_moe_int4_streaming loads sharded PLE n-gram tables + buffers on CPU (BF16 and --ple-int8) and rejects corrupt shards."""
+    import copy
+    import json
+    from pathlib import Path
+    from safetensors.torch import save_file
+    from ark_gdn.distill import Int8FrozenEmbedding, load_hf_moe_int4_streaming, quantize_moe_experts_int4
+
+    cfg, hf_model = _make_tiny_qwen4_exp()
+    ref_q = copy.deepcopy(hf_model)
+    n_q_ref = quantize_moe_experts_int4(ref_q, device=torch.device("cpu"), group_size=16)
+    assert n_q_ref == 4
+
+    # Save checkpoint using the real Qwen4Exp HF layout: `model.language_model.*` prefix + 4 sharded PLE parts
+    ckpt_dir = tmp_path / "qwen4_sharded"
+    ckpt_dir.mkdir()
+    cfg.save_pretrained(ckpt_dir)
+    sd = hf_model.state_dict()
+    ple_key = "model.layers.1.ple.ple_embedding.ngram_embedding.weight"
+    ple_w = sd.pop(ple_key)
+    n_parts = cfg.split_ngram_parts
+    chunks = ple_w.chunk(n_parts, dim=0)
+
+    s1_tensors: dict[str, torch.Tensor] = {}
+    s2_tensors: dict[str, torch.Tensor] = {}
+    for k, v in sd.items():
+        raw_k = "model.language_model." + k[len("model.") :] if k.startswith("model.") else k
+        if ".layers.0." in k or ".layers.1." in k:
+            s1_tensors[raw_k] = v.contiguous()
+        else:
+            s2_tensors[raw_k] = v.contiguous()
+    for p_idx, ch in enumerate(chunks):
+        raw_k = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{p_idx}.weight"
+        (s1_tensors if p_idx < 2 else s2_tensors)[raw_k] = ch.contiguous()
+
+    save_file(s1_tensors, str(ckpt_dir / "model-00001-of-00002.safetensors"))
+    save_file(s2_tensors, str(ckpt_dir / "model-00002-of-00002.safetensors"))
+    wm = {k: "model-00001-of-00002.safetensors" for k in s1_tensors}
+    wm.update({k: "model-00002-of-00002.safetensors" for k in s2_tensors})
+    (ckpt_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}, indent=2))
+
+    ids = torch.randint(2, 200, (1, 20))
+    with torch.no_grad():
+        ref_logits = ref_q(ids).logits
+
+    # 1. Exact CPU BF16/FP32 PLE streaming match
+    loaded_fp32, n_q = load_hf_moe_int4_streaming(
+        str(ckpt_dir), dtype=torch.float32, device=torch.device("cpu"), group_size=16, ple_int8=False
+    )
+    assert n_q == 4
+    ple_emb = loaded_fp32.model.layers[1].ple.ple_embedding.ngram_embedding
+    assert isinstance(ple_emb, torch.nn.Embedding) and ple_emb.weight.device.type == "cpu"
+    with torch.no_grad():
+        got_logits = loaded_fp32(ids).logits
+    assert (got_logits - ref_logits).abs().max().item() < 1e-5
+
+    # 2. Per-row INT8 CPU PLE streaming (--ple-int8)
+    loaded_i8, n_q_i8 = load_hf_moe_int4_streaming(
+        str(ckpt_dir), dtype=torch.float32, device=torch.device("cpu"), group_size=16, ple_int8=True
+    )
+    assert n_q_i8 == 4
+    ple_i8 = loaded_i8.model.layers[1].ple.ple_embedding.ngram_embedding
+    assert isinstance(ple_i8, Int8FrozenEmbedding) and ple_i8.weight.device.type == "cpu"
+    with torch.no_grad():
+        i8_logits = loaded_i8(ids).logits
+    cos = torch.nn.functional.cosine_similarity(ref_logits.flatten(), i8_logits.flatten(), dim=0).item()
+    assert cos > 0.999, f"INT8 PLE cosine too low: {cos}"
+
+    # 3. Missing PLE shard fails loudly
+    bad_dir = tmp_path / "qwen4_missing_shard"
+    bad_dir.mkdir()
+    cfg.save_pretrained(bad_dir)
+    s2_bad = {k: v for k, v in s2_tensors.items() if not k.endswith("shard_3.weight")}
+    save_file(s1_tensors, str(bad_dir / "model-00001-of-00002.safetensors"))
+    save_file(s2_bad, str(bad_dir / "model-00002-of-00002.safetensors"))
+    wm_bad = {k: "model-00001-of-00002.safetensors" for k in s1_tensors}
+    wm_bad.update({k: "model-00002-of-00002.safetensors" for k in s2_bad})
+    (bad_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm_bad}, indent=2))
+    with pytest.raises(RuntimeError, match="CPU embeddings"):
+        load_hf_moe_int4_streaming(str(bad_dir), dtype=torch.float32, device=torch.device("cpu"), group_size=16)
+
+    # 4. Resume validation rejects --ple-int8 flip
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "distill_side_adapter_ple_mod",
+        Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    saved = {
+        "teacher_model": "org/tiny-qwen4",
+        "seq_len": 1024,
+        "stage3_seq_len": 1024,
+        "niah_mix_prob": 0.25,
+        "kv_budget": 0.10,
+        "batch_size": 1,
+        "grad_accum": 1,
+        "load_in_4bit": False,
+        "moe_int4": True,
+        "ple_int8": True,
+    }
+    mod._validate_resume_state(
+        saved,
+        model_id="org/tiny-qwen4",
+        seq_len=1024,
+        stage3_seq_len=1024,
+        niah_mix_prob=0.25,
+        kv_budget=0.10,
+        batch_size=1,
+        grad_accum=1,
+        load_in_4bit=False,
+        moe_int4=True,
+        ple_int8=True,
+    )
+    with pytest.raises(ValueError, match="ple_int8"):
+        mod._validate_resume_state(
+            saved,
+            model_id="org/tiny-qwen4",
+            seq_len=1024,
+            stage3_seq_len=1024,
+            niah_mix_prob=0.25,
+            kv_budget=0.10,
+            batch_size=1,
+            grad_accum=1,
+            load_in_4bit=False,
+            moe_int4=True,
+            ple_int8=False,
+        )
+
+    # Legacy train_state missing ple_int8 defaults to False (accepts False, rejects True)
+    saved_legacy = {k: v for k, v in saved.items() if k != "ple_int8"}
+    mod._validate_resume_state(
+        saved_legacy,
+        model_id="org/tiny-qwen4",
+        seq_len=1024,
+        stage3_seq_len=1024,
+        niah_mix_prob=0.25,
+        kv_budget=0.10,
+        batch_size=1,
+        grad_accum=1,
+        load_in_4bit=False,
+        moe_int4=True,
+        ple_int8=False,
+    )
+    with pytest.raises(ValueError, match="ple_int8"):
+        mod._validate_resume_state(
+            saved_legacy,
+            model_id="org/tiny-qwen4",
+            seq_len=1024,
+            stage3_seq_len=1024,
+            niah_mix_prob=0.25,
+            kv_budget=0.10,
+            batch_size=1,
+            grad_accum=1,
+            load_in_4bit=False,
+            moe_int4=True,
+            ple_int8=True,
+        )
+
+
+def test_qwen4_exp_indexed_teacher_parity_past_budget_and_cuda_ple_restore() -> None:
+    """Crossing Qwen4Exp's indexer budget preserves exact HF teacher parity in prefill, cached decode, and Stage 1/3."""
+    from ark_gdn.distill import quantize_moe_experts_int4
+
+    _, hf_model = _make_tiny_qwen4_exp(indexer_budget=32)
+    student = convert_hf_to_block_exit_adapter(
+        hf_model,
+        sink_tokens=4,
+        local_window=16,
+        block_span=4,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=8,
+        gdn_k_lora_rank=8,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+        share_backbone=True,
+    )
+    assert student.layers[3].mixer.native_teacher_attn is hf_model.model.layers[3].self_attn
+    # Native indexer weights must never appear in exported adapter_state_dict or trainable params
+    assert not any("native_teacher_attn" in k for k in student.adapter_state_dict())
+    assert not any("native_teacher_attn" in n for n, p in student.named_parameters() if p.requires_grad)
+
+    torch.manual_seed(123)
+    ids = torch.randint(2, 200, (1, 96))  # 3x indexer_budget (32)
+    from transformers.cache_utils import DynamicCache
+
+    with torch.no_grad():
+        t_logits = hf_model(ids).logits
+        s_logits = student(ids, force_routing="all_kv")
+
+        # Cached prefill + streaming decode with force_routing="all_kv" must match HF cached decode past budget
+        hf_cache = DynamicCache(config=hf_model.config)
+        hf_pre = hf_model(ids[:, :80], cache=hf_cache, use_cache=True).logits
+        hf_decs = [hf_pre]
+        for pos in range(80, ids.shape[1]):
+            hf_decs.append(hf_model(ids[:, pos : pos + 1], cache=hf_cache, use_cache=True).logits)
+        hf_stream = torch.cat(hf_decs, dim=1)
+
+        cache = student.create_cache(1, dtype=torch.float32, device=ids.device)
+        pre = student(ids[:, :80], cache=cache, force_routing="all_kv")
+        decs = [pre]
+        for pos in range(80, ids.shape[1]):
+            decs.append(student(ids[:, pos : pos + 1], cache=cache, force_routing="all_kv"))
+        stream_logits = torch.cat(decs, dim=1)
+
+        # Confirm the indexer actually changed logits past budget (otherwise test wouldn't guard S1)
+        saved_native = student.layers[3].mixer.native_teacher_attn
+        student.layers[3].mixer.native_teacher_attn = None
+        dense_logits = student(ids, force_routing="all_kv")
+        student.layers[3].mixer.native_teacher_attn = saved_native
+
+    assert (t_logits - dense_logits).abs().max().item() > 1e-3, "test fixture must diverge from dense past indexer budget"
+    assert (t_logits - s_logits).abs().max().item() < 1e-4
+    assert torch.equal(t_logits.argmax(dim=-1), s_logits.argmax(dim=-1))
+    assert (hf_stream - stream_logits).abs().max().item() < 1e-4
+    assert torch.equal(hf_stream.argmax(dim=-1), stream_logits.argmax(dim=-1))
+
+    # memory_stats must count native indexed KV + compression buffers once in total_allocated_mib
+    # without inflating native_recurrent_state_mib or double-counting dense_kv_mib
+    with torch.no_grad():
+        ids_192 = torch.randint(2, 200, (1, 192))
+        c96 = student.create_cache(1, dtype=torch.float32, device=ids.device)
+        student(ids, cache=c96, force_routing="all_kv")
+        st96 = c96.memory_stats()
+        c192 = student.create_cache(1, dtype=torch.float32, device=ids.device)
+        student(ids_192, cache=c192, force_routing="all_kv")
+        st192 = c192.memory_stats()
+    # Check exact indexed contribution (keys + values + compressed_states + compression_tails) at each length
+    for c_obj, st_map in ((c96, st96), (c192, st192)):
+        lay3 = c_obj.hf_cache.layers[3]
+        idx_b = lay3.keys.numel() * lay3.keys.element_size() + lay3.values.numel() * lay3.values.element_size()
+        idx_b += sum(t.numel() * t.element_size() for t in lay3.compressed_states.values())
+        idx_b += sum(t.numel() * t.element_size() for t in lay3.compression_tails.values())
+        base_ark_b = sum(lc.allocated_bytes() for lc in c_obj.layers)
+        expected_total_mib = (base_ark_b + idx_b) / (1024.0 ** 2) + st_map["native_recurrent_state_mib"]
+        assert abs(st_map["total_allocated_mib"] - expected_total_mib) < 1e-6
+    expected_kv_delta_mib = (2 * 2 * 96 * 32 * 4) / (1024.0 ** 2)
+    assert abs(st192["native_recurrent_state_mib"] - st96["native_recurrent_state_mib"]) < 1e-9
+    assert abs((st192["dense_kv_mib"] - st96["dense_kv_mib"]) - expected_kv_delta_mib) < 1e-6
+
+    # Stage 1 and Stage 3 crossing indexer_budget must run cleanly with finite losses
+    batches = [ids, torch.randint(2, 200, (1, 96))]
+    m1 = stage1_block_exit_transfer(student, batches, lr=5e-3, max_steps=1)
+    assert m1.steps == 1 and torch.isfinite(torch.tensor(m1.end_loss))
+    m3 = stage3_block_exit_kl_recovery(student, batches[:1], teacher=None, lr=2e-3, max_steps=1, grad_accum=1)
+    assert m3.steps == 1 and torch.isfinite(torch.tensor(m3.end_loss))
+
+    # Non-streaming quantize_moe_experts_int4 when PLE weight starts on CUDA restores nn.Parameter on CPU,
+    # and an exception during blk.to(device) reattaches the exact original CUDA Parameter untouched.
+    if torch.cuda.is_available():
+        from ark_gdn.distill import _move_block_preserving_cpu_embeds
+
+        _, hf_cuda = _make_tiny_qwen4_exp(indexer_budget=32)
+        hf_cuda.to("cuda")
+        blk1 = hf_cuda.model.layers[1]
+        orig_param = blk1.ple.ple_embedding.ngram_embedding.weight
+        assert orig_param.device.type == "cuda"
+        orig_to = blk1.to
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("injected blk.to failure")
+
+        blk1.to = _boom  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="injected blk.to failure"):
+                _move_block_preserving_cpu_embeds(
+                    blk1, torch.device("cuda"), tuple(getattr(hf_cuda, "_no_placement_params", ()))
+                )
+        finally:
+            blk1.to = orig_to  # type: ignore[method-assign]
+        assert blk1.ple.ple_embedding.ngram_embedding.weight is orig_param
+        assert blk1.ple.ple_embedding.ngram_embedding.weight.device.type == "cuda"
+
+        n_q = quantize_moe_experts_int4(hf_cuda, device=torch.device("cuda"), group_size=16)
+        assert n_q == 4
+        ple_w = hf_cuda.model.layers[1].ple.ple_embedding.ngram_embedding.weight
+        assert isinstance(ple_w, torch.nn.Parameter) and ple_w.device.type == "cpu"
