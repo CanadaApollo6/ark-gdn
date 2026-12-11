@@ -1494,14 +1494,66 @@ def _dequant_int4_3d(packed: torch.Tensor, scale: torch.Tensor, group_size: int)
     return (q.to(scale.dtype) * scale.unsqueeze(-1)).reshape(k_cnt, out_dim, in_dim)
 
 
-def _run_sorted_moe_experts(
+def _gather_dequant_int4_3d(
+    q: torch.Tensor,
+    s: torch.Tensor,
+    hit_ids: torch.Tensor,
+    c_start: int,
+    c_end: int,
+    *,
+    all_hit: bool,
+    group_size: int,
+    out_device: torch.device,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    if all_hit:
+        q_sel = q[c_start:c_end]
+        s_sel = s[c_start:c_end]
+    else:
+        chunk_ids = hit_ids[c_start:c_end]
+        q_sel = q.index_select(0, chunk_ids)
+        s_sel = s.index_select(0, chunk_ids)
+    if q_sel.device != out_device:
+        nb_q = all_hit and out_device.type == "cuda" and q.is_pinned()
+        nb_s = all_hit and out_device.type == "cuda" and s.is_pinned()
+        q_sel = q_sel.to(device=out_device, non_blocking=nb_q)
+        s_sel = s_sel.to(device=out_device, non_blocking=nb_s)
+    return _dequant_int4_3d(q_sel, s_sel, group_size).to(out_dtype)
+
+
+def _build_inv_order(order: torch.Tensor, total_slots: int) -> torch.Tensor:
+    active_total = order.numel()
+    if active_total == total_slots:
+        inv_order = torch.empty(total_slots, device=order.device, dtype=torch.long)
+    else:
+        inv_order = torch.full((total_slots,), active_total, device=order.device, dtype=torch.long)
+    inv_order[order] = torch.arange(active_total, device=order.device, dtype=torch.long)
+    return inv_order
+
+
+def _unsort_slots(sorted_t: torch.Tensor, inv_order: torch.Tensor, active_total: int, total_slots: int) -> torch.Tensor:
+    if active_total == total_slots:
+        return sorted_t.index_select(0, inv_order)
+    pad_shape = (1, *sorted_t.shape[1:])
+    padded = torch.cat([sorted_t, sorted_t.new_zeros(pad_shape)], dim=0)
+    return padded.index_select(0, inv_order)
+
+
+def _run_int4_moe_forward_chunked(
     hidden_states: torch.Tensor,
     order: torch.Tensor,
     top_k: int,
     wt_sorted: torch.Tensor,
+    hit_ids: torch.Tensor,
     offsets: list[tuple[int, int]],
-    w_gu: torch.Tensor,
-    w_dn: torch.Tensor,
+    gu_q: torch.Tensor,
+    gu_s: torch.Tensor,
+    dn_q: torch.Tensor,
+    dn_s: torch.Tensor,
+    *,
+    all_hit: bool,
+    group_size: int,
+    expert_chunk: int,
     act_fn,
 ) -> torch.Tensor:
     num_tokens, hidden_dim = hidden_states.shape
@@ -1516,21 +1568,40 @@ def _run_sorted_moe_experts(
         .index_select(0, order)
     )
     out_chunks: list[torch.Tensor] = []
-    for pos_i, (off, end) in enumerate(offsets):
-        cur = h_sorted[off:end]
-        gate, up = F.linear(cur, w_gu[pos_i]).chunk(2, dim=-1)
-        cur = F.linear(act_fn(gate) * up, w_dn[pos_i])
-        out_chunks.append(cur * wt_sorted[off:end])
+    n_hit = len(offsets)
+    for c_start in range(0, n_hit, expert_chunk):
+        c_end = min(c_start + expert_chunk, n_hit)
+        w_gu = _gather_dequant_int4_3d(
+            gu_q,
+            gu_s,
+            hit_ids,
+            c_start,
+            c_end,
+            all_hit=all_hit,
+            group_size=group_size,
+            out_device=hidden_states.device,
+            out_dtype=hidden_states.dtype,
+        )
+        w_dn = _gather_dequant_int4_3d(
+            dn_q,
+            dn_s,
+            hit_ids,
+            c_start,
+            c_end,
+            all_hit=all_hit,
+            group_size=group_size,
+            out_device=hidden_states.device,
+            out_dtype=hidden_states.dtype,
+        )
+        for local_i, (off, end) in enumerate(offsets[c_start:c_end]):
+            cur = h_sorted[off:end]
+            gate, up = F.linear(cur, w_gu[local_i]).chunk(2, dim=-1)
+            cur = F.linear(act_fn(gate) * up, w_dn[local_i])
+            out_chunks.append(cur * wt_sorted[off:end])
+        del w_gu, w_dn
     out_sorted = torch.cat(out_chunks, dim=0)
-    if active_total == total_slots:
-        inv_order = torch.empty(total_slots, device=order.device, dtype=torch.long)
-        inv_order[order] = torch.arange(active_total, device=order.device, dtype=torch.long)
-        unsorted = out_sorted.index_select(0, inv_order)
-    else:
-        padded = torch.cat([out_sorted, out_sorted.new_zeros((1, hidden_dim))], dim=0)
-        inv_order = torch.full((total_slots,), active_total, device=order.device, dtype=torch.long)
-        inv_order[order] = torch.arange(active_total, device=order.device, dtype=torch.long)
-        unsorted = padded.index_select(0, inv_order)
+    inv_order = _build_inv_order(order, total_slots)
+    unsorted = _unsort_slots(out_sorted, inv_order, active_total, total_slots)
     return unsorted.view(num_tokens, top_k, hidden_dim).sum(dim=1, dtype=torch.float32).to(hidden_states.dtype)
 
 
@@ -1549,6 +1620,7 @@ class _Int4FrozenMoeExpertsFn(torch.autograd.Function):
         dn_s: torch.Tensor,
         num_experts: int,
         group_size: int,
+        expert_chunk: int,
         act_fn,
     ) -> torch.Tensor:
         with torch.no_grad():
@@ -1561,6 +1633,9 @@ class _Int4FrozenMoeExpertsFn(torch.autograd.Function):
             active_total = sum(counts_cpu)
             if active_total == 0:
                 ctx.active_total = 0
+                ctx.w_shape = top_k_weights.shape
+                ctx.w_dtype = top_k_weights.dtype
+                ctx.w_device = top_k_weights.device
                 return torch.zeros_like(hidden_states)
             order = order[:active_total]
             wt_sorted = top_k_weights.reshape(-1).index_select(0, order).unsqueeze(-1)
@@ -1572,20 +1647,31 @@ class _Int4FrozenMoeExpertsFn(torch.autograd.Function):
                     hit_list.append(e_idx)
                     offsets.append((off, off + cnt))
                     off += cnt
+            all_hit = len(hit_list) == num_experts
             hit_ids = torch.tensor(hit_list, device=gu_q.device, dtype=torch.long)
-            w_gu = _dequant_int4_3d(gu_q.index_select(0, hit_ids), gu_s.index_select(0, hit_ids), group_size).to(
-                hidden_states.dtype
+            out = _run_int4_moe_forward_chunked(
+                hidden_states,
+                order,
+                k,
+                wt_sorted,
+                hit_ids,
+                offsets,
+                gu_q,
+                gu_s,
+                dn_q,
+                dn_s,
+                all_hit=all_hit,
+                group_size=group_size,
+                expert_chunk=expert_chunk,
+                act_fn=act_fn,
             )
-            w_dn = _dequant_int4_3d(dn_q.index_select(0, hit_ids), dn_s.index_select(0, hit_ids), group_size).to(
-                hidden_states.dtype
-            )
-            out = _run_sorted_moe_experts(hidden_states, order, k, wt_sorted, offsets, w_gu, w_dn, act_fn)
-            del w_gu, w_dn
 
         ctx.active_total = active_total
         ctx.top_k = k
         ctx.offsets = offsets
+        ctx.all_hit = all_hit
         ctx.group_size = group_size
+        ctx.expert_chunk = expert_chunk
         ctx.act_fn = act_fn
         ctx.device_type = hidden_states.device.type
         ctx.autocast_enabled = torch.is_autocast_enabled(ctx.device_type) if ctx.device_type in ("cuda", "cpu") else False
@@ -1599,6 +1685,7 @@ class _Int4FrozenMoeExpertsFn(torch.autograd.Function):
             return (
                 torch.zeros_like(grad_out) if ctx.needs_input_grad[0] else None,
                 None,
+                torch.zeros(ctx.w_shape, dtype=ctx.w_dtype, device=ctx.w_device) if ctx.needs_input_grad[2] else None,
                 None,
                 None,
                 None,
@@ -1607,34 +1694,104 @@ class _Int4FrozenMoeExpertsFn(torch.autograd.Function):
                 None,
                 None,
                 None,
-            )
-        hidden_states, top_k_weights, order, hit_ids, gu_q, gu_s, dn_q, dn_s = ctx.saved_tensors
-        with torch.no_grad():
-            w_gu = _dequant_int4_3d(gu_q.index_select(0, hit_ids), gu_s.index_select(0, hit_ids), ctx.group_size).to(
-                hidden_states.dtype
-            )
-            w_dn = _dequant_int4_3d(dn_q.index_select(0, hit_ids), dn_s.index_select(0, hit_ids), ctx.group_size).to(
-                hidden_states.dtype
             )
         need_h = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[2]
+        if not need_h and not need_w:
+            return (None,) * 11
+
+        hidden_states, top_k_weights, order, hit_ids, gu_q, gu_s, dn_q, dn_s = ctx.saved_tensors
+        num_tokens, hidden_dim = hidden_states.shape
+        k = ctx.top_k
+        total_slots = num_tokens * k
+        active_total = ctx.active_total
+        with torch.no_grad():
+            h_sorted = (
+                hidden_states.unsqueeze(1)
+                .expand(num_tokens, k, hidden_dim)
+                .reshape(total_slots, hidden_dim)
+                .index_select(0, order)
+            )
+            wt_sorted = top_k_weights.reshape(-1).index_select(0, order).unsqueeze(-1)
+            grad_out_sorted_f32 = (
+                grad_out.to(torch.float32)
+                .unsqueeze(1)
+                .expand(num_tokens, k, hidden_dim)
+                .reshape(total_slots, hidden_dim)
+                .index_select(0, order)
+            )
+
         amp_ctx = (
             torch.amp.autocast(ctx.device_type, dtype=ctx.autocast_dtype, enabled=True)
             if ctx.autocast_enabled
             else torch.amp.autocast(ctx.device_type if ctx.device_type in ("cuda", "cpu") else "cpu", enabled=False)
         )
-        with torch.enable_grad(), amp_ctx:
-            h_leaf = hidden_states.detach().requires_grad_(need_h)
-            w_leaf = top_k_weights.detach().requires_grad_(need_w)
-            wt_sorted = w_leaf.reshape(-1).index_select(0, order).unsqueeze(-1)
-            out = _run_sorted_moe_experts(h_leaf, order, ctx.top_k, wt_sorted, ctx.offsets, w_gu, w_dn, ctx.act_fn)
-            targets = [t for t, need in ((h_leaf, need_h), (w_leaf, need_w)) if need]
-            grads = torch.autograd.grad(out, targets, grad_out) if targets else ()
-        del w_gu, w_dn, out
-        it = iter(grads)
-        grad_h = next(it) if need_h else None
-        grad_w = next(it) if need_w else None
-        return grad_h, None, grad_w, None, None, None, None, None, None, None
+        grad_h_chunks: list[torch.Tensor] = []
+        grad_wt_chunks: list[torch.Tensor] = []
+        n_hit = len(ctx.offsets)
+        for c_start in range(0, n_hit, ctx.expert_chunk):
+            c_end = min(c_start + ctx.expert_chunk, n_hit)
+            c_tok_start = ctx.offsets[c_start][0]
+            c_tok_end = ctx.offsets[c_end - 1][1]
+            with torch.no_grad():
+                w_gu = _gather_dequant_int4_3d(
+                    gu_q,
+                    gu_s,
+                    hit_ids,
+                    c_start,
+                    c_end,
+                    all_hit=ctx.all_hit,
+                    group_size=ctx.group_size,
+                    out_device=hidden_states.device,
+                    out_dtype=hidden_states.dtype,
+                )
+                w_dn = _gather_dequant_int4_3d(
+                    dn_q,
+                    dn_s,
+                    hit_ids,
+                    c_start,
+                    c_end,
+                    all_hit=ctx.all_hit,
+                    group_size=ctx.group_size,
+                    out_device=hidden_states.device,
+                    out_dtype=hidden_states.dtype,
+                )
+            with torch.enable_grad(), amp_ctx:
+                h_c = h_sorted[c_tok_start:c_tok_end].detach().requires_grad_(need_h)
+                wt_c = wt_sorted[c_tok_start:c_tok_end].detach().requires_grad_(need_w)
+                out_parts: list[torch.Tensor] = []
+                for local_i, (off, end) in enumerate(ctx.offsets[c_start:c_end]):
+                    lo, hi = off - c_tok_start, end - c_tok_start
+                    cur = h_c[lo:hi]
+                    gate, up = F.linear(cur, w_gu[local_i]).chunk(2, dim=-1)
+                    cur = F.linear(ctx.act_fn(gate) * up, w_dn[local_i])
+                    out_parts.append(cur * wt_c[lo:hi])
+                chunk_out = torch.cat(out_parts, dim=0)
+                chunk_grad_out = grad_out_sorted_f32[c_tok_start:c_tok_end].to(chunk_out.dtype)
+                targets = [t for t, need in ((h_c, need_h), (wt_c, need_w)) if need]
+                grads = torch.autograd.grad(chunk_out, targets, chunk_grad_out)
+            it = iter(grads)
+            if need_h:
+                grad_h_chunks.append(next(it))
+            if need_w:
+                grad_wt_chunks.append(next(it))
+            del w_gu, w_dn, chunk_out, out_parts, h_c, wt_c, grads
+
+        with torch.no_grad():
+            inv_order = _build_inv_order(order, total_slots)
+            if need_h:
+                gh_sorted = torch.cat(grad_h_chunks, dim=0)
+                gh_unsorted = _unsort_slots(gh_sorted, inv_order, active_total, total_slots)
+                grad_h = gh_unsorted.view(num_tokens, k, hidden_dim).sum(dim=1, dtype=torch.float32).to(hidden_states.dtype)
+            else:
+                grad_h = None
+            if need_w:
+                gw_sorted = torch.cat(grad_wt_chunks, dim=0).squeeze(-1)
+                gw_unsorted = _unsort_slots(gw_sorted, inv_order, active_total, total_slots)
+                grad_w = gw_unsorted.view(num_tokens, k).to(top_k_weights.dtype)
+            else:
+                grad_w = None
+        return grad_h, None, grad_w, None, None, None, None, None, None, None, None
 
 
 class Int4FrozenMoeExperts(nn.Module):
@@ -1651,13 +1808,17 @@ class Int4FrozenMoeExperts(nn.Module):
         dn_q: torch.Tensor,
         dn_s: torch.Tensor,
         group_size: int = 32,
+        expert_chunk: int = 32,
     ) -> None:
         super().__init__()
+        if expert_chunk <= 0:
+            raise ValueError(f"expert_chunk must be > 0, got {expert_chunk}")
         self.num_experts = num_experts
         self.hidden_dim = hidden_dim
         self.intermediate_dim = intermediate_dim
         self.act_fn = act_fn
         self.group_size = group_size
+        self.expert_chunk = int(expert_chunk)
         self.register_buffer("gu_q", gu_q, persistent=False)
         self.register_buffer("gu_s", gu_s, persistent=False)
         self.register_buffer("dn_q", dn_q, persistent=False)
@@ -1672,15 +1833,20 @@ class Int4FrozenMoeExperts(nn.Module):
         device: torch.device,
         group_size: int = 32,
         chunk_experts: int = 64,
+        storage_device: torch.device | None = None,
+        pin_cpu: bool = False,
+        expert_chunk: int = 32,
     ) -> "Int4FrozenMoeExperts":
         gu = experts_mod.gate_up_proj.data
         dn = experts_mod.down_proj.data
         e_cnt, gu_out, hidden_dim = gu.shape
         _, _, inter_dim = dn.shape
-        gu_q = torch.empty((e_cnt, gu_out, hidden_dim // 2), dtype=torch.uint8, device=device)
-        gu_s = torch.empty((e_cnt, gu_out, hidden_dim // group_size), dtype=torch.bfloat16, device=device)
-        dn_q = torch.empty((e_cnt, hidden_dim, inter_dim // 2), dtype=torch.uint8, device=device)
-        dn_s = torch.empty((e_cnt, hidden_dim, inter_dim // group_size), dtype=torch.bfloat16, device=device)
+        store_dev = device if storage_device is None else storage_device
+        want_pin = bool(pin_cpu and store_dev.type == "cpu" and device.type == "cuda")
+        gu_q = _alloc_expert_buf((e_cnt, gu_out, hidden_dim // 2), torch.uint8, store_dev, want_pin)
+        gu_s = _alloc_expert_buf((e_cnt, gu_out, hidden_dim // group_size), torch.bfloat16, store_dev, want_pin)
+        dn_q = _alloc_expert_buf((e_cnt, hidden_dim, inter_dim // 2), torch.uint8, store_dev, want_pin)
+        dn_s = _alloc_expert_buf((e_cnt, hidden_dim, inter_dim // group_size), torch.bfloat16, store_dev, want_pin)
         for s in range(0, e_cnt, chunk_experts):
             e = min(s + chunk_experts, e_cnt)
             pq, sc = _pack_int4_3d(gu[s:e].to(device=device, non_blocking=False), group_size=group_size)
@@ -1701,6 +1867,7 @@ class Int4FrozenMoeExperts(nn.Module):
             dn_q=dn_q,
             dn_s=dn_s,
             group_size=group_size,
+            expert_chunk=expert_chunk,
         )
 
     def forward(
@@ -1720,6 +1887,7 @@ class Int4FrozenMoeExperts(nn.Module):
                 self.dn_s,
                 self.num_experts,
                 self.group_size,
+                self.expert_chunk,
                 self.act_fn,
             )
         k = top_k_index.shape[1]
@@ -1740,14 +1908,139 @@ class Int4FrozenMoeExperts(nn.Module):
                 hit_list.append(e_idx)
                 offsets.append((off, off + cnt))
                 off += cnt
+        all_hit = len(hit_list) == self.num_experts
         hit_ids = torch.tensor(hit_list, device=self.gu_q.device, dtype=torch.long)
-        w_gu = _dequant_int4_3d(
-            self.gu_q.index_select(0, hit_ids), self.gu_s.index_select(0, hit_ids), self.group_size
-        ).to(hidden_states.dtype)
-        w_dn = _dequant_int4_3d(
-            self.dn_q.index_select(0, hit_ids), self.dn_s.index_select(0, hit_ids), self.group_size
-        ).to(hidden_states.dtype)
-        return _run_sorted_moe_experts(hidden_states, order, k, wt_sorted, offsets, w_gu, w_dn, self.act_fn)
+        return _run_int4_moe_forward_chunked(
+            hidden_states,
+            order,
+            k,
+            wt_sorted,
+            hit_ids,
+            offsets,
+            self.gu_q,
+            self.gu_s,
+            self.dn_q,
+            self.dn_s,
+            all_hit=all_hit,
+            group_size=self.group_size,
+            expert_chunk=self.expert_chunk,
+            act_fn=self.act_fn,
+        )
+
+
+def _alloc_expert_buf(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device,
+    pin_memory: bool,
+) -> torch.Tensor:
+    if pin_memory and device.type == "cpu":
+        try:
+            return torch.empty(shape, dtype=dtype, device=device, pin_memory=True)
+        except RuntimeError:
+            pass
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
+def _rmtree_private_dir(path: str, *, raise_on_error: bool = True) -> None:
+    """Recursively delete a private per-shard staging dir, handling read-only blobs (e.g. 0o444 Xet store)."""
+    import os
+    import shutil
+    import stat
+    import sys
+
+    if not os.path.exists(path):
+        return
+
+    def _chmod_and_retry(func, target_path: str, _exc) -> None:
+        try:
+            parent_dir = os.path.dirname(target_path)
+            if parent_dir and os.path.exists(parent_dir):
+                os.chmod(parent_dir, os.stat(parent_dir).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            if os.path.exists(target_path) and not os.path.islink(target_path):
+                mode = os.stat(target_path).st_mode
+                os.chmod(target_path, mode | stat.S_IWUSR | (stat.S_IXUSR if os.path.isdir(target_path) else 0))
+            func(target_path)
+        except OSError:
+            if raise_on_error:
+                raise
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_chmod_and_retry)
+        else:
+            shutil.rmtree(path, onerror=_chmod_and_retry)
+    except OSError:
+        if raise_on_error:
+            raise
+
+
+def _make_private_hf_shard_dir() -> str:
+    """Create an exclusive per-shard temporary cache dir on the HF cache filesystem when writable."""
+    import os
+    import tempfile
+
+    try:
+        from huggingface_hub import constants as hf_const
+
+        hub_cache = Path(hf_const.HF_HUB_CACHE).expanduser().resolve(strict=False)
+        parent = hub_cache.parent
+        candidates: list[Path] = []
+        if hub_cache.is_dir() and parent != hub_cache:
+            try:
+                if os.stat(hub_cache).st_dev != os.stat(parent).st_dev:
+                    candidates.append(hub_cache)
+                else:
+                    candidates.extend([parent, hub_cache])
+            except OSError:
+                candidates.extend([parent, hub_cache])
+        elif parent != hub_cache:
+            candidates.extend([parent, hub_cache])
+        elif hub_cache.is_dir():
+            candidates.append(hub_cache)
+        for base in candidates:
+            try:
+                base.mkdir(parents=True, exist_ok=True)
+                return tempfile.mkdtemp(prefix=".ark_gdn_shard_tmp_", dir=str(base))
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return tempfile.mkdtemp(prefix="ark_gdn_shard_tmp_")
+
+
+def _download_remote_shard(
+    hf_hub_download_fn,
+    model_id: str,
+    filename: str,
+    *,
+    revision: str | None = None,
+    evict: bool = False,
+) -> tuple[str, str | None]:
+    """Fetch a remote HF shard, using an exclusive per-shard cache dir when `evict` is True.
+
+    Pre-existing shards in the user's shared HF Hub cache are read in place and never modified or
+    deleted. Newly fetched Hub shard files land in a private `cache_dir` owned solely by this call
+    so both classic blobs and HF Hub 2.7 Xet shared-store payloads are reclaimed immediately after
+    streaming without racing concurrent Hub processes (the Xet runtime may still maintain its own
+    bounded `HF_XET_CACHE` chunk/log state).
+    """
+    base_kw: dict = {"revision": revision} if revision is not None else {}
+    if not evict:
+        return hf_hub_download_fn(model_id, filename, **base_kw), None
+
+    try:
+        return hf_hub_download_fn(model_id, filename, local_files_only=True, **base_kw), None
+    except (FileNotFoundError, OSError):
+        pass
+
+    shard_tmp = _make_private_hf_shard_dir()
+    try:
+        sh_path = hf_hub_download_fn(model_id, filename, cache_dir=shard_tmp, **base_kw)
+    except BaseException:
+        _rmtree_private_dir(shard_tmp, raise_on_error=False)
+        raise
+    return sh_path, shard_tmp
 
 
 @torch.no_grad()
@@ -1822,18 +2115,34 @@ def load_hf_moe_int4_streaming(
     device: torch.device,
     group_size: int = 32,
     chunk_experts: int = 64,
+    moe_gpu_layers: int | None = None,
+    evict_hf_shards: bool = False,
+    expert_chunk: int = 32,
 ) -> tuple[nn.Module, int]:
-    """Stream-load a HF 3D-MoE CausalLM shard-by-shard, quantizing experts to INT4 directly onto `device`.
+    """Stream-load a HF 3D-MoE CausalLM shard-by-shard, quantizing experts to INT4.
 
-    Never materializes the full BF16 expert tensors in CPU RAM or GPU VRAM (peak CPU RAM ~2-4 GB,
-    peak GPU VRAM ~20.5 GB for 35B MoE), keeping attention, linear_attention, norms, embeddings,
-    and lm_head in `dtype`.
+    Never materializes the full BF16 expert tensors in CPU RAM or GPU VRAM (peak CPU RAM ~2-4 GB
+    when all experts stay on GPU). When `moe_gpu_layers` is set, the first `moe_gpu_layers` MoE
+    layers live on `device` and the remaining MoE layers live in CPU RAM (pinned when `device`
+    is CUDA, with pageable fallback), while attention, linear_attention, norms, embeddings, and
+    `lm_head` stay on `device` in `dtype`. When `evict_hf_shards` is True on remote HF Hub repos,
+    uncached `.safetensors` shards are staged in an exclusive per-shard temporary cache directory
+    and deleted immediately after streaming (leaving pre-existing shared HF cache files untouched).
     """
     import gc
     import json
     from collections import defaultdict
     from safetensors import safe_open
     from transformers import AutoConfig, AutoModelForCausalLM
+
+    if moe_gpu_layers is not None and (isinstance(moe_gpu_layers, bool) or moe_gpu_layers < 0):
+        raise ValueError(f"moe_gpu_layers must be None or a non-negative int, got {moe_gpu_layers!r}")
+    if group_size <= 0 or group_size % 2 != 0:
+        raise ValueError(f"group_size must be a positive even int, got {group_size!r}")
+    if chunk_experts <= 0:
+        raise ValueError(f"chunk_experts must be > 0, got {chunk_experts!r}")
+    if expert_chunk <= 0:
+        raise ValueError(f"expert_chunk must be > 0, got {expert_chunk!r}")
 
     cfg = AutoConfig.from_pretrained(model_id)
     text_cfg = getattr(cfg, "text_config", cfg)
@@ -1845,10 +2154,13 @@ def load_hf_moe_int4_streaming(
 
     lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
 
-    # Replace 3D MoE experts with INT4 shells allocated directly on `device`
+    # Replace 3D MoE experts with INT4 shells allocated on `device` (first `moe_gpu_layers`) or CPU RAM
     expert_shells: dict[str, tuple[Int4FrozenMoeExperts, str]] = {}
     layer_experts: dict[int, Int4FrozenMoeExperts] = {}
     n_quant = 0
+    n_gpu_layers = 0
+    n_cpu_layers = 0
+    n_cpu_pinned = 0
     for idx, blk in enumerate(lm.layers):
         mlp = getattr(blk, "mlp", None)
         exp = getattr(mlp, "experts", None) if mlp is not None else None
@@ -1861,16 +2173,24 @@ def load_hf_moe_int4_streaming(
         ):
             e_cnt, gu_out, hidden_dim = exp.gate_up_proj.shape
             _, _, inter_dim = exp.down_proj.shape
+            on_gpu = (moe_gpu_layers is None) or (n_quant < moe_gpu_layers)
+            exp_dev = device if on_gpu else torch.device("cpu")
+            want_pin = exp_dev.type == "cpu" and device.type == "cuda"
+            gu_q = _alloc_expert_buf((e_cnt, gu_out, hidden_dim // 2), torch.uint8, exp_dev, want_pin)
+            gu_s = _alloc_expert_buf((e_cnt, gu_out, hidden_dim // group_size), torch.bfloat16, exp_dev, want_pin)
+            dn_q = _alloc_expert_buf((e_cnt, hidden_dim, inter_dim // 2), torch.uint8, exp_dev, want_pin)
+            dn_s = _alloc_expert_buf((e_cnt, hidden_dim, inter_dim // group_size), torch.bfloat16, exp_dev, want_pin)
             q_exp = Int4FrozenMoeExperts(
                 num_experts=e_cnt,
                 hidden_dim=hidden_dim,
                 intermediate_dim=inter_dim,
                 act_fn=exp.act_fn,
-                gu_q=torch.empty((e_cnt, gu_out, hidden_dim // 2), dtype=torch.uint8, device=device),
-                gu_s=torch.empty((e_cnt, gu_out, hidden_dim // group_size), dtype=torch.bfloat16, device=device),
-                dn_q=torch.empty((e_cnt, hidden_dim, inter_dim // 2), dtype=torch.uint8, device=device),
-                dn_s=torch.empty((e_cnt, hidden_dim, inter_dim // group_size), dtype=torch.bfloat16, device=device),
+                gu_q=gu_q,
+                gu_s=gu_s,
+                dn_q=dn_q,
+                dn_s=dn_s,
                 group_size=group_size,
+                expert_chunk=expert_chunk,
             )
             mlp.experts = q_exp
             prefix = f"model.layers.{idx}.mlp.experts"
@@ -1878,6 +2198,12 @@ def load_hf_moe_int4_streaming(
             expert_shells[f"{prefix}.down_proj"] = (q_exp, "dn")
             layer_experts[idx] = q_exp
             n_quant += 1
+            if exp_dev.type == "cuda":
+                n_gpu_layers += 1
+            elif device.type == "cuda":
+                n_cpu_layers += 1
+                if gu_q.is_pinned() and gu_s.is_pinned() and dn_q.is_pinned() and dn_s.is_pinned():
+                    n_cpu_pinned += 1
 
     if n_quant == 0:
         raise ValueError(f"load_hf_moe_int4_streaming: no 3D MoE expert modules found in {model_id}")
@@ -1910,31 +2236,12 @@ def load_hf_moe_int4_streaming(
     # Resolve safetensors shard map (local dir or HF Hub)
     local_dir = Path(model_id)
     shard_to_keys: dict[str, list[str]] = defaultdict(list)
-    if local_dir.is_dir():
-        idx_file = local_dir / "model.safetensors.index.json"
-        if idx_file.is_file():
-            wm = json.loads(idx_file.read_text())["weight_map"]
-            for k, sh in wm.items():
-                shard_to_keys[str(local_dir / sh)].append(k)
-        else:
-            sf = local_dir / "model.safetensors"
-            with safe_open(str(sf), framework="pt", device="cpu") as f:
-                shard_to_keys[str(sf)] = list(f.keys())
-        is_remote = False
-    else:
-        from huggingface_hub import hf_hub_download
-
-        is_remote = True
-        try:
-            idx_path = hf_hub_download(model_id, "model.safetensors.index.json")
-            wm = json.loads(Path(idx_path).read_text())["weight_map"]
-            for k, sh in wm.items():
-                shard_to_keys[sh].append(k)
-        except Exception:
-            sf_path = hf_hub_download(model_id, "model.safetensors")
-            with safe_open(sf_path, framework="pt", device="cpu") as f:
-                shard_to_keys[sf_path] = list(f.keys())
-            is_remote = False
+    hf_hub_download_fn = None
+    pinned_rev: str | None = None
+    single_shard_tmp: str | None = None
+    loaded_params: set[str] = set()
+    loaded_experts: set[str] = set()
+    split_seen: dict[tuple[int, str], set[int]] = defaultdict(set)
 
     def _canonical_key(raw_key: str) -> str:
         if raw_key.startswith("model.language_model."):
@@ -1952,74 +2259,132 @@ def load_hf_moe_int4_streaming(
                 return l_idx, e_idx, parts[6]
         return None
 
-    loaded_params: set[str] = set()
-    loaded_experts: set[str] = set()
-    split_seen: dict[tuple[int, str], set[int]] = defaultdict(set)
-    needed_shards: list[tuple[str, list[tuple[str, str]]]] = []
-    for sh, keys in sorted(shard_to_keys.items()):
-        pairs = []
-        for raw_k in keys:
-            ck = _canonical_key(raw_k)
-            if ck in param_map or ck in expert_shells or _parse_split_expert_key(ck) is not None:
-                pairs.append((raw_k, ck))
-        if pairs:
-            needed_shards.append((sh, pairs))
+    try:
+        if local_dir.is_dir():
+            idx_file = local_dir / "model.safetensors.index.json"
+            if idx_file.is_file():
+                wm = json.loads(idx_file.read_text())["weight_map"]
+                for k, sh in wm.items():
+                    shard_to_keys[str((local_dir / sh).resolve())].append(k)
+            else:
+                sf = (local_dir / "model.safetensors").resolve()
+                with safe_open(str(sf), framework="pt", device="cpu") as f:
+                    shard_to_keys[str(sf)] = list(f.keys())
+            fetch_per_shard = False
+        else:
+            from huggingface_hub import hf_hub_download as hf_hub_download_fn
 
-    for sh_idx, (sh, pairs) in enumerate(needed_shards, 1):
-        sh_path = hf_hub_download(model_id, sh) if is_remote else sh
-        with safe_open(sh_path, framework="pt", device="cpu") as f:
-            for raw_k, ck in pairs:
-                if ck in expert_shells:
-                    q_exp, kind = expert_shells[ck]
-                    t_slice = f.get_slice(raw_k)
-                    e_cnt = q_exp.num_experts
-                    dst_q = q_exp.gu_q if kind == "gu" else q_exp.dn_q
-                    dst_s = q_exp.gu_s if kind == "gu" else q_exp.dn_s
-                    for s in range(0, e_cnt, chunk_experts):
-                        e = min(s + chunk_experts, e_cnt)
-                        chunk_t = t_slice[s:e].to(device=device, non_blocking=False)
-                        pq, sc = _pack_int4_3d(chunk_t, group_size=group_size)
-                        dst_q[s:e].copy_(pq)
-                        dst_s[s:e].copy_(sc)
-                        del chunk_t, pq, sc
-                    loaded_experts.add(ck)
-                elif (sp := _parse_split_expert_key(ck)) is not None:
-                    l_idx, e_idx, proj = sp
-                    q_exp = layer_experts[l_idx]
-                    if not (0 <= e_idx < q_exp.num_experts):
-                        raise ValueError(
-                            f"Split expert key {raw_k!r} has out-of-range expert index {e_idx} "
-                            f"(expected 0 <= e < {q_exp.num_experts})"
-                        )
-                    seen_set = split_seen[(l_idx, proj)]
-                    if e_idx in seen_set:
-                        raise ValueError(f"Duplicate split expert tensor for layer {l_idx} expert {e_idx} {proj}: {raw_k!r}")
-                    t = f.get_tensor(raw_k).to(device=device, non_blocking=False).unsqueeze(0)
-                    pq, sc = _pack_int4_3d(t, group_size=group_size)
-                    inter = q_exp.intermediate_dim
-                    if proj == "gate_proj":
-                        q_exp.gu_q[e_idx : e_idx + 1, :inter].copy_(pq)
-                        q_exp.gu_s[e_idx : e_idx + 1, :inter].copy_(sc)
-                    elif proj == "up_proj":
-                        q_exp.gu_q[e_idx : e_idx + 1, inter:].copy_(pq)
-                        q_exp.gu_s[e_idx : e_idx + 1, inter:].copy_(sc)
-                    else:
-                        q_exp.dn_q[e_idx : e_idx + 1].copy_(pq)
-                        q_exp.dn_s[e_idx : e_idx + 1].copy_(sc)
-                    del t, pq, sc
-                    seen_set.add(e_idx)
-                    if len(split_seen[(l_idx, "gate_proj")]) == q_exp.num_experts and len(split_seen[(l_idx, "up_proj")]) == q_exp.num_experts:
-                        loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.gate_up_proj")
-                    if len(split_seen[(l_idx, "down_proj")]) == q_exp.num_experts:
-                        loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.down_proj")
+            try:
+                idx_path = hf_hub_download_fn(model_id, "model.safetensors.index.json")
+                pinned_rev = _extract_hf_snapshot_revision(Path(idx_path))
+                wm = json.loads(Path(idx_path).read_text())["weight_map"]
+                for k, sh in wm.items():
+                    shard_to_keys[Path(sh).as_posix()].append(k)
+                fetch_per_shard = True
+            except Exception:
+                sf_path, single_shard_tmp = _download_remote_shard(
+                    hf_hub_download_fn, model_id, "model.safetensors", evict=evict_hf_shards
+                )
+                with safe_open(sf_path, framework="pt", device="cpu") as f:
+                    shard_to_keys[sf_path] = list(f.keys())
+                fetch_per_shard = False
+
+        needed_shards: list[tuple[str, list[tuple[str, str]]]] = []
+        for sh, keys in sorted(shard_to_keys.items()):
+            pairs = []
+            for raw_k in keys:
+                ck = _canonical_key(raw_k)
+                if ck in param_map or ck in expert_shells or _parse_split_expert_key(ck) is not None:
+                    pairs.append((raw_k, ck))
+            if pairs:
+                needed_shards.append((sh, pairs))
+
+        n_shards = len(needed_shards)
+        for sh_idx, (sh, pairs) in enumerate(needed_shards, 1):
+            shard_tmp: str | None = None
+            shard_ok = False
+            try:
+                if fetch_per_shard:
+                    assert hf_hub_download_fn is not None
+                    sh_path, shard_tmp = _download_remote_shard(
+                        hf_hub_download_fn,
+                        model_id,
+                        sh,
+                        revision=pinned_rev,
+                        evict=evict_hf_shards,
+                    )
                 else:
-                    p = param_map[ck]
-                    t = f.get_tensor(raw_k)
-                    p.copy_(t.to(device=device, dtype=p.dtype))
-                    del t
-                    loaded_params.add(ck)
-        if device.type == "cuda" and (sh_idx % 4 == 0 or sh_idx == len(needed_shards)):
-            torch.cuda.empty_cache()
+                    sh_path = sh
+                    shard_tmp = single_shard_tmp
+                    single_shard_tmp = None
+                with safe_open(sh_path, framework="pt", device="cpu") as f:
+                    for raw_k, ck in pairs:
+                        if ck in expert_shells:
+                            q_exp, kind = expert_shells[ck]
+                            t_slice = f.get_slice(raw_k)
+                            e_cnt = q_exp.num_experts
+                            dst_q = q_exp.gu_q if kind == "gu" else q_exp.dn_q
+                            dst_s = q_exp.gu_s if kind == "gu" else q_exp.dn_s
+                            for s in range(0, e_cnt, chunk_experts):
+                                e = min(s + chunk_experts, e_cnt)
+                                chunk_t = t_slice[s:e].to(device=device, non_blocking=False)
+                                pq, sc = _pack_int4_3d(chunk_t, group_size=group_size)
+                                dst_q[s:e].copy_(pq)
+                                dst_s[s:e].copy_(sc)
+                                del chunk_t, pq, sc
+                            del t_slice
+                            loaded_experts.add(ck)
+                        elif (sp := _parse_split_expert_key(ck)) is not None:
+                            l_idx, e_idx, proj = sp
+                            q_exp = layer_experts[l_idx]
+                            if not (0 <= e_idx < q_exp.num_experts):
+                                raise ValueError(
+                                    f"Split expert key {raw_k!r} has out-of-range expert index {e_idx} "
+                                    f"(expected 0 <= e < {q_exp.num_experts})"
+                                )
+                            seen_set = split_seen[(l_idx, proj)]
+                            if e_idx in seen_set:
+                                raise ValueError(
+                                    f"Duplicate split expert tensor for layer {l_idx} expert {e_idx} {proj}: {raw_k!r}"
+                                )
+                            t = f.get_tensor(raw_k).to(device=device, non_blocking=False).unsqueeze(0)
+                            pq, sc = _pack_int4_3d(t, group_size=group_size)
+                            inter = q_exp.intermediate_dim
+                            if proj == "gate_proj":
+                                q_exp.gu_q[e_idx : e_idx + 1, :inter].copy_(pq)
+                                q_exp.gu_s[e_idx : e_idx + 1, :inter].copy_(sc)
+                            elif proj == "up_proj":
+                                q_exp.gu_q[e_idx : e_idx + 1, inter:].copy_(pq)
+                                q_exp.gu_s[e_idx : e_idx + 1, inter:].copy_(sc)
+                            else:
+                                q_exp.dn_q[e_idx : e_idx + 1].copy_(pq)
+                                q_exp.dn_s[e_idx : e_idx + 1].copy_(sc)
+                            del t, pq, sc
+                            seen_set.add(e_idx)
+                            if (
+                                len(split_seen[(l_idx, "gate_proj")]) == q_exp.num_experts
+                                and len(split_seen[(l_idx, "up_proj")]) == q_exp.num_experts
+                            ):
+                                loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.gate_up_proj")
+                            if len(split_seen[(l_idx, "down_proj")]) == q_exp.num_experts:
+                                loaded_experts.add(f"model.layers.{l_idx}.mlp.experts.down_proj")
+                        else:
+                            p = param_map[ck]
+                            t = f.get_tensor(raw_k)
+                            p.copy_(t.to(device=device, dtype=p.dtype))
+                            del t
+                            loaded_params.add(ck)
+                shard_ok = True
+            finally:
+                if shard_tmp is not None:
+                    _rmtree_private_dir(shard_tmp, raise_on_error=shard_ok)
+            if device.type == "cuda" and (sh_idx % 4 == 0 or sh_idx == n_shards):
+                torch.cuda.empty_cache()
+            if n_shards >= 16 and (sh_idx % 10 == 0 or sh_idx == n_shards):
+                print(f"  [moe-int4] streamed shard {sh_idx}/{n_shards}", flush=True)
+    finally:
+        if single_shard_tmp is not None:
+            _rmtree_private_dir(single_shard_tmp, raise_on_error=False)
 
     if "lm_head.weight" in param_map and "lm_head.weight" not in loaded_params and getattr(text_cfg, "tie_word_embeddings", False):
         model.tie_weights()
@@ -2031,6 +2396,13 @@ def load_hf_moe_int4_streaming(
         raise RuntimeError(
             f"Streaming INT4 MoE load missing {len(missing_p)} params ({missing_p[:5]}) "
             f"and {len(missing_e)} expert tensors ({missing_e[:5]})"
+        )
+
+    if n_cpu_layers > 0:
+        print(
+            f"  [moe-int4] placement: {n_gpu_layers} MoE layers on {device}, "
+            f"{n_cpu_layers} on CPU ({n_cpu_pinned} pinned, {n_cpu_layers - n_cpu_pinned} pageable).",
+            flush=True,
         )
 
     gc.collect()

@@ -189,6 +189,74 @@ def eval_variable_tracking(model, tok, filler: list[int], ctx_len: int, device: 
     }
 
 
+def evaluate_student(
+    student,
+    tok,
+    filler: list[int],
+    device: torch.device,
+    *,
+    niah_lengths: list[int],
+    ruler_lengths: list[int],
+    threshold_scales: list[float],
+    include_teacher: bool = False,
+    model_id: str = "",
+    adapter_dir: str = "",
+    haystack: str | list[str] = "",
+    peft_lora: str | None = None,
+    peft_lora_sha256: str | None = None,
+    peft_lora_revision: str | None = None,
+) -> dict:
+    base_thresholds = [
+        None if not blk.mixer.is_adapted else blk.mixer.router_threshold.detach().clone()
+        for blk in student.layers
+    ]
+    report: dict = {
+        "model": model_id,
+        "peft_lora": peft_lora,
+        "peft_lora_sha256": peft_lora_sha256,
+        "peft_lora_revision": peft_lora_revision,
+        "adapter_dir": str(adapter_dir),
+        "haystack": haystack,
+        "arms": {},
+    }
+    arm_specs: list[tuple[str, str, float | None]] = []
+    if include_teacher:
+        arm_specs.append(("teacher_all_kv", "all_kv", None))
+    for sc in threshold_scales:
+        arm_specs.append((f"stream_scale_{sc:.2f}", "learned", sc))
+
+    try:
+        for arm_name, force_routing, scale in arm_specs:
+            t0 = time.perf_counter()
+            if scale is not None:
+                for blk, base_thr in zip(student.layers, base_thresholds):
+                    if base_thr is not None:
+                        blk.mixer.router_threshold.data.copy_(base_thr * scale)
+            print(f"\n=== ARM: {arm_name} (force_routing={force_routing}, scale={scale}) ===", flush=True)
+            arm_res: dict = {"single_niah": {}, "mk_niah": {}, "var_track": {}}
+            for L in niah_lengths:
+                r = eval_single_niah(student, tok, filler, L, device, force_routing=force_routing)
+                arm_res["single_niah"][str(L)] = r
+                print(f"  S-NIAH @{L:5d}: {r['hits']}/{r['total']} (kv={100*r['avg_global_kv']:4.1f}%)", flush=True)
+            for L in ruler_lengths:
+                mk = eval_multi_key_niah(student, tok, filler, L, device, force_routing=force_routing)
+                vt = eval_variable_tracking(student, tok, filler, L, device, force_routing=force_routing)
+                arm_res["mk_niah"][str(L)] = mk
+                arm_res["var_track"][str(L)] = vt
+                print(
+                    f"  RULER  @{L:5d}: MK-NIAH={mk['hits']}/{mk['total']} (kv={100*mk['avg_global_kv']:4.1f}%) | "
+                    f"VT={vt['hits']}/{vt['total']} (kv={100*vt['avg_global_kv']:4.1f}%)",
+                    flush=True,
+                )
+            arm_res["elapsed_secs"] = round(time.perf_counter() - t0, 1)
+            report["arms"][arm_name] = arm_res
+    finally:
+        for blk, base_thr in zip(student.layers, base_thresholds):
+            if base_thr is not None:
+                blk.mixer.router_threshold.data.copy_(base_thr)
+    return report
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Long-context streaming NIAH + RULER-style eval for Block-Exit Ark-GDN")
     p.add_argument("--adapter-dir", required=True, help="Exported side-adapter directory (adapter_config.json + safetensors)")
@@ -201,10 +269,31 @@ def main() -> None:
     p.add_argument("--fineweb-haystack", action="store_true", help="Use FineWeb-Edu prose instead of local code glob")
     p.add_argument("--load-in-4bit", action="store_true", help="Load frozen backbone in 4-bit NF4 (bitsandbytes) for 8B-14B+ eval on 24 GB GPUs")
     p.add_argument("--moe-int4", action="store_true", help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/lm_head in BF16")
+    p.add_argument(
+        "--moe-int4-gpu-layers",
+        type=int,
+        default=None,
+        help="With --moe-int4, keep the first N MoE expert layers on GPU and offload remaining MoE layers to CPU RAM (default: all on GPU)",
+    )
+    p.add_argument(
+        "--evict-hf-shards",
+        action="store_true",
+        help="With --moe-int4 on remote HF repos, stage each uncached safetensors shard in an exclusive temp cache dir and delete it immediately after streaming",
+    )
     p.add_argument("--peft-lora", default=None, help="Optional PEFT LoRA repo or local dir (defaults to adapter_config.json peft_lora if present)")
     p.add_argument("--no-peft-lora", action="store_true", help="Ignore adapter_config.json peft_lora and evaluate on the unmodified base model")
     p.add_argument("--out", default=None, help="Optional JSON output path")
     args = p.parse_args()
+
+    if args.load_in_4bit and args.moe_int4:
+        raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
+    if args.moe_int4_gpu_layers is not None:
+        if not args.moe_int4:
+            raise ValueError("--moe-int4-gpu-layers requires --moe-int4")
+        if args.moe_int4_gpu_layers < 0:
+            raise ValueError(f"--moe-int4-gpu-layers must be >= 0, got {args.moe_int4_gpu_layers}")
+    if args.evict_hf_shards and not args.moe_int4:
+        raise ValueError("--evict-hf-shards requires --moe-int4")
 
     ad_dir = Path(args.adapter_dir)
     ad_cfg = json.loads((ad_dir / "adapter_config.json").read_text())
@@ -242,6 +331,8 @@ def main() -> None:
         dtype=dtype,
         load_in_4bit=args.load_in_4bit,
         moe_int4=args.moe_int4,
+        moe_gpu_layers=args.moe_int4_gpu_layers,
+        evict_hf_shards=args.evict_hf_shards,
         peft_lora=peft_lora,
         peft_lora_revision=peft_lora_revision,
         peft_lora_sha256=peft_lora_sha256,
@@ -276,51 +367,22 @@ def main() -> None:
         txt = "\n\n".join(Path(fp).read_text(errors="ignore") for fp in paths if Path(fp).is_file())
         filler = tok.encode(txt, add_special_tokens=False)
 
-    base_thresholds = [
-        None if not blk.mixer.is_adapted else blk.mixer.router_threshold.detach().clone()
-        for blk in student.layers
-    ]
-
-    report: dict = {
-        "model": model_id,
-        "peft_lora": peft_lora,
-        "peft_lora_sha256": peft_lora_sha256,
-        "peft_lora_revision": peft_lora_revision,
-        "adapter_dir": str(ad_dir),
-        "haystack": "fineweb-edu" if args.fineweb_haystack else args.haystack_glob,
-        "arms": {},
-    }
-
-    arm_specs: list[tuple[str, str, float | None]] = []
-    if args.include_teacher:
-        arm_specs.append(("teacher_all_kv", "all_kv", None))
-    for sc in args.threshold_scales:
-        arm_specs.append((f"stream_scale_{sc:.2f}", "learned", sc))
-
-    for arm_name, force_routing, scale in arm_specs:
-        t0 = time.perf_counter()
-        if scale is not None:
-            for blk, base_thr in zip(student.layers, base_thresholds):
-                if base_thr is not None:
-                    blk.mixer.router_threshold.data.copy_(base_thr * scale)
-        print(f"\n=== ARM: {arm_name} (force_routing={force_routing}, scale={scale}) ===", flush=True)
-        arm_res: dict = {"single_niah": {}, "mk_niah": {}, "var_track": {}}
-        for L in args.niah_lengths:
-            r = eval_single_niah(student, tok, filler, L, device, force_routing=force_routing)
-            arm_res["single_niah"][str(L)] = r
-            print(f"  S-NIAH @{L:5d}: {r['hits']}/{r['total']} (kv={100*r['avg_global_kv']:4.1f}%)", flush=True)
-        for L in args.ruler_lengths:
-            mk = eval_multi_key_niah(student, tok, filler, L, device, force_routing=force_routing)
-            vt = eval_variable_tracking(student, tok, filler, L, device, force_routing=force_routing)
-            arm_res["mk_niah"][str(L)] = mk
-            arm_res["var_track"][str(L)] = vt
-            print(
-                f"  RULER  @{L:5d}: MK-NIAH={mk['hits']}/{mk['total']} (kv={100*mk['avg_global_kv']:4.1f}%) | "
-                f"VT={vt['hits']}/{vt['total']} (kv={100*vt['avg_global_kv']:4.1f}%)",
-                flush=True,
-            )
-        arm_res["elapsed_secs"] = round(time.perf_counter() - t0, 1)
-        report["arms"][arm_name] = arm_res
+    report = evaluate_student(
+        student,
+        tok,
+        filler,
+        device,
+        niah_lengths=args.niah_lengths,
+        ruler_lengths=args.ruler_lengths,
+        threshold_scales=args.threshold_scales,
+        include_teacher=args.include_teacher,
+        model_id=model_id,
+        adapter_dir=str(ad_dir),
+        haystack="fineweb-edu" if args.fineweb_haystack else args.haystack_glob,
+        peft_lora=peft_lora,
+        peft_lora_sha256=peft_lora_sha256,
+        peft_lora_revision=peft_lora_revision,
+    )
 
     if args.out:
         out_p = Path(args.out)

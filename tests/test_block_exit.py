@@ -1387,6 +1387,7 @@ def test_resume_validates_moe_int4_and_eval_script_help(tmp_path) -> None:
     """S2, S3, S6, R2-1, R2-2: precision validation, legacy NF4 recovery, pre-load check, and gs=32 default."""
     import importlib.util
     import json
+    from pathlib import Path
     import subprocess
     import sys
     from pathlib import Path
@@ -1618,6 +1619,7 @@ def test_merge_peft_lora_and_resume_validation(tmp_path):
     and rejects unsupported options, missing keys, and resume mismatches before model load."""
     import importlib.util
     import json
+    from pathlib import Path
     import subprocess
     import sys
     from pathlib import Path
@@ -2412,3 +2414,547 @@ def test_merge_peft_lora_and_resume_validation(tmp_path):
         got_w = ov_m.model.language_model.layers[1].self_attn.q_proj.weight
         assert got_w.is_contiguous()
         assert (got_w - expected_q_w).abs().max().item() < 1e-5
+
+
+def test_int4_moe_chunked_and_cpu_offload_forward_backward_and_stage3(tmp_path) -> None:
+    """Chunked INT4 MoE forward/backward and hybrid GPU/CPU expert offload match dense reference and train in Stage 3."""
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeExperts
+
+    from ark_gdn.distill import (
+        Int4FrozenMoeExperts,
+        _dequant_int4_3d,
+        load_hf_moe_int4_streaming,
+        stage1_block_exit_transfer,
+        stage3_block_exit_kl_recovery,
+    )
+
+    torch.manual_seed(17)
+    cfg = Qwen3_5MoeTextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=256,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        attn_output_gate=True,
+        tie_word_embeddings=True,
+    )
+
+    ref_exp = Qwen3_5MoeExperts(cfg).to(DEVICE, dtype=torch.float32)
+    with torch.no_grad():
+        ref_exp.gate_up_proj.normal_(0.0, 0.05)
+        ref_exp.down_proj.normal_(0.0, 0.05)
+
+    # Chunked GPU experts (expert_chunk=2 forces 4 chunks across 8 experts)
+    q_gpu = Int4FrozenMoeExperts.from_bf16_module(ref_exp, device=DEVICE, group_size=32, chunk_experts=4, expert_chunk=2)
+    q_cpu_pin = Int4FrozenMoeExperts.from_bf16_module(
+        ref_exp, device=DEVICE, group_size=32, chunk_experts=4, storage_device=torch.device("cpu"), pin_cpu=True, expert_chunk=2
+    )
+    q_cpu_page = Int4FrozenMoeExperts.from_bf16_module(
+        ref_exp, device=DEVICE, group_size=32, chunk_experts=4, storage_device=torch.device("cpu"), pin_cpu=False, expert_chunk=2
+    )
+    assert q_gpu.gu_q.device.type == DEVICE.type
+    assert q_cpu_pin.gu_q.device.type == "cpu"
+    assert q_cpu_page.gu_q.device.type == "cpu"
+    assert not q_cpu_page.gu_q.is_pinned()
+
+    deq_exp = Qwen3_5MoeExperts(cfg).to(DEVICE, dtype=torch.float32)
+    with torch.no_grad():
+        deq_exp.gate_up_proj.copy_(_dequant_int4_3d(q_gpu.gu_q, q_gpu.gu_s, 32).float())
+        deq_exp.down_proj.copy_(_dequant_int4_3d(q_gpu.dn_q, q_gpu.dn_s, 32).float())
+
+    # Test (a) all-hit (8/8 experts), (b) partial-hit (3/8 experts), (c) inactive/out-of-range slots
+    cases = [
+        ("all_hit", torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7], [1, 4], [7, 0]], device=DEVICE)),
+        ("partial_hit", torch.tensor([[0, 3], [3, 6], [6, 0], [0, 3], [6, 3], [3, 0]], device=DEVICE)),
+        ("masked_slots", torch.tensor([[0, 8], [8, 5], [2, 8], [8, 8], [5, 0], [8, 2]], device=DEVICE)),
+    ]
+    for case_name, top_k_idx in cases:
+        n_tok = top_k_idx.shape[0]
+        h0 = torch.randn(n_tok, 64, device=DEVICE, dtype=torch.float32)
+        w0 = torch.softmax(torch.randn(n_tok, 2, device=DEVICE, dtype=torch.float32), dim=-1)
+        g_out = torch.randn(n_tok, 64, device=DEVICE, dtype=torch.float32)
+
+        # Reference (only valid slots contribute)
+        h_ref = h0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        if case_name == "masked_slots":
+            valid = top_k_idx < 8
+            safe_idx = torch.where(valid, top_k_idx, torch.zeros_like(top_k_idx))
+            safe_w = torch.where(valid, w_ref, torch.zeros_like(w_ref))
+            y_ref = deq_exp(h_ref, safe_idx, safe_w)
+        else:
+            y_ref = deq_exp(h_ref, top_k_idx, w_ref)
+        gh_ref, gw_ref = torch.autograd.grad(y_ref, (h_ref, w_ref), g_out)
+
+        for tag, mod in (("gpu_chunked", q_gpu), ("cpu_pinned", q_cpu_pin), ("cpu_pageable", q_cpu_page)):
+            # Eval / no_grad path
+            with torch.no_grad():
+                y_eval = mod(h0, top_k_idx, w0)
+            assert (y_eval - y_ref.detach()).abs().max().item() < 1e-5, f"{case_name}/{tag} eval mismatch"
+            # Autograd forward + backward path
+            h_t = h0.clone().requires_grad_(True)
+            w_t = w0.clone().requires_grad_(True)
+            y_t = mod(h_t, top_k_idx, w_t)
+            assert (y_t.detach() - y_ref.detach()).abs().max().item() < 1e-5, f"{case_name}/{tag} fwd mismatch"
+            gh_t, gw_t = torch.autograd.grad(y_t, (h_t, w_t), g_out)
+            assert (gh_t - gh_ref).abs().max().item() < 1e-5, f"{case_name}/{tag} grad_h mismatch"
+            assert (gw_t - gw_ref).abs().max().item() < 1e-5, f"{case_name}/{tag} grad_w mismatch"
+
+    # Zero-active-slot edge case: returns exact zeros for output, grad_h, and grad_w
+    z_idx = torch.full((4, 2), 8, device=DEVICE, dtype=torch.long)
+    h_z = torch.randn(4, 64, device=DEVICE, requires_grad=True)
+    w_z = torch.ones(4, 2, device=DEVICE, requires_grad=True)
+    y_z = q_cpu_pin(h_z, z_idx, w_z)
+    assert torch.equal(y_z, torch.zeros_like(h_z))
+    gh_z, gw_z = torch.autograd.grad(y_z, (h_z, w_z), torch.ones_like(y_z))
+    assert torch.equal(gh_z, torch.zeros_like(h_z))
+    assert torch.equal(gw_z, torch.zeros_like(w_z))
+
+    # CUDA BF16 autocast parity for CPU-offloaded chunked experts
+    if DEVICE.type == "cuda":
+        h_bf = torch.randn(10, 64, device=DEVICE, dtype=torch.float32)
+        w_bf = torch.softmax(torch.randn(10, 2, device=DEVICE, dtype=torch.float32), dim=-1)
+        idx_bf = torch.tensor([[0, 1], [2, 3], [4, 5], [6, 7], [0, 4], [1, 5], [2, 6], [3, 7], [7, 0], [5, 2]], device=DEVICE)
+        g_bf = torch.randn(10, 64, device=DEVICE, dtype=torch.float32)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ha = h_bf.clone().requires_grad_(True)
+            wa = w_bf.clone().requires_grad_(True)
+            ya = q_gpu(ha, idx_bf, wa)
+            gha, gwa = torch.autograd.grad(ya, (ha, wa), g_bf)
+            hb = h_bf.clone().requires_grad_(True)
+            wb = w_bf.clone().requires_grad_(True)
+            yb = q_cpu_pin(hb, idx_bf, wb)
+            ghb, gwb = torch.autograd.grad(yb, (hb, wb), g_bf)
+        assert torch.equal(ya.detach(), yb.detach())
+        assert torch.equal(gha, ghb)
+        assert torch.equal(gwa, gwb)
+
+    # Streaming loader hybrid placement: moe_gpu_layers=1 -> layer 0 on DEVICE, layers 1..3 on CPU
+    hf_base = Qwen3_5MoeForCausalLM(cfg).eval()
+    ckpt_dir = tmp_path / "moe_hybrid"
+    hf_base.save_pretrained(ckpt_dir)
+
+    with pytest.raises(ValueError, match="moe_gpu_layers"):
+        load_hf_moe_int4_streaming(str(ckpt_dir), dtype=torch.float32, device=DEVICE, moe_gpu_layers=-1)
+    with pytest.raises(ValueError, match="moe_gpu_layers"):
+        load_hf_moe_int4_streaming(str(ckpt_dir), dtype=torch.float32, device=DEVICE, moe_gpu_layers=True)
+    with pytest.raises(ValueError, match="expert_chunk"):
+        load_hf_moe_int4_streaming(str(ckpt_dir), dtype=torch.float32, device=DEVICE, expert_chunk=0)
+
+    all_gpu, n_all = load_hf_moe_int4_streaming(str(ckpt_dir), dtype=torch.float32, device=DEVICE, chunk_experts=4, expert_chunk=2)
+    hybrid, n_hyb = load_hf_moe_int4_streaming(
+        str(ckpt_dir), dtype=torch.float32, device=DEVICE, chunk_experts=4, moe_gpu_layers=1, expert_chunk=2
+    )
+    assert n_all == 4 and n_hyb == 4
+    assert hybrid.model.layers[0].mlp.experts.gu_q.device.type == DEVICE.type
+    for li in (1, 2, 3):
+        assert hybrid.model.layers[li].mlp.experts.gu_q.device.type == "cpu"
+        assert hybrid.model.layers[li].mlp.gate.weight.device.type == DEVICE.type
+
+    ids = torch.randint(0, 256, (1, 48), device=DEVICE)
+    with torch.no_grad():
+        assert torch.allclose(all_gpu(ids).logits, hybrid(ids).logits, atol=1e-5, rtol=1e-5)
+    del all_gpu
+
+    student = convert_hf_to_block_exit_adapter(
+        hybrid,
+        sink_tokens=4,
+        local_window=16,
+        block_span=8,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=16,
+        gdn_k_lora_rank=16,
+        gdn_v_lora_rank=16,
+        share_backbone=True,
+    )
+    # Converting to student must preserve CPU placement of offloaded expert layers
+    assert student.layers[0].mlp.experts.gu_q.device.type == DEVICE.type
+    for li in (1, 2, 3):
+        assert student.layers[li].mlp.experts.gu_q.device.type == "cpu"
+
+    batches = [torch.randint(0, 256, (1, 48)) for _ in range(4)]
+    m1 = stage1_block_exit_transfer(student, batches, lr=2e-3, max_steps=2)
+    m3 = stage3_block_exit_kl_recovery(student, batches, teacher=None, lr=1e-3, max_steps=2, grad_accum=1)
+    assert math.isfinite(m1.end_loss) and math.isfinite(m3.end_loss)
+
+
+def test_load_hf_moe_int4_streaming_evict_hf_shards(tmp_path) -> None:
+    """evict_hf_shards stages uncached remote shards in an exclusive temp dir, reclaims all bytes (incl. Xet store) & mmaps per shard, and never touches local or pre-cached shared files."""
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    from unittest.mock import patch
+    from safetensors.torch import save_file
+    from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
+
+    from ark_gdn.distill import load_hf_moe_int4_streaming
+
+    torch.manual_seed(23)
+    cfg = Qwen3_5MoeTextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        max_position_embeddings=128,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        num_experts=4,
+        num_experts_per_tok=2,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        layer_types=["linear_attention", "full_attention"],
+        attn_output_gate=True,
+        tie_word_embeddings=True,
+    )
+    hf_base = Qwen3_5MoeForCausalLM(cfg).eval()
+    sd = {k: v.detach().cpu().contiguous() for k, v in hf_base.state_dict().items() if k != "lm_head.weight"}
+
+    # 1. Local directory with evict_hf_shards=True must NEVER delete local files
+    local_dir = tmp_path / "local_ckpt"
+    hf_base.save_pretrained(local_dir)
+    local_sf = local_dir / "model.safetensors"
+    assert local_sf.is_file()
+    load_hf_moe_int4_streaming(str(local_dir), dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True)
+    assert local_sf.is_file()
+
+    # 2. Multi-shard remote repo:
+    #    - shard 1 is uncached -> downloaded into private cache_dir (simulating HF Hub 2.7 Xet shared-store layout),
+    #      must be completely deleted AND unmapped in /proc/self/maps BEFORE shard 2 download starts!
+    #    - shard 2 is ALREADY present in user's shared HF cache -> served via local_files_only=True and NEVER touched!
+    shared_cache = tmp_path / "user_hf_cache" / "hub"
+    rev1 = "a" * 40
+    shared_snap = shared_cache / "models--org--tiny-moe" / "snapshots" / rev1
+    shared_blobs = shared_cache / "models--org--tiny-moe" / "blobs"
+    shared_snap.mkdir(parents=True)
+    shared_blobs.mkdir(parents=True)
+    cfg.save_pretrained(shared_snap)
+
+    keys = sorted(sd.keys())
+    s1_keys = [k for k in keys if ".layers.0." in k]
+    s2_keys = [k for k in keys if ".layers.0." not in k]
+    sh1_name = "model-00001-of-00002.safetensors"
+    sh2_name = "model-00002-of-00002.safetensors"
+    b2_shared = shared_blobs / "etag_shard2_shared"
+    save_file({k: sd[k] for k in s2_keys}, str(b2_shared))
+    os.symlink("../../blobs/etag_shard2_shared", shared_snap / sh2_name)
+    wm = {k: sh1_name for k in s1_keys}
+    wm.update({k: sh2_name for k in s2_keys})
+    idx_file = shared_snap / "model.safetensors.index.json"
+    idx_file.write_text(json.dumps({"metadata": {}, "weight_map": wm}))
+
+    private_dirs_seen: list[Path] = []
+    shard1_exists_at_shard2_fetch: list[bool] = []
+    shard1_mapped_at_shard2_fetch: list[bool] = []
+    revisions_seen: list[str | None] = []
+
+    def _write_private_shard(cache_dir: str, filename: str, tensors: dict) -> str:
+        cdir = Path(cache_dir)
+        private_dirs_seen.append(cdir)
+        repo_dir = cdir / "models--org--tiny-moe"
+        snap_dir = repo_dir / "snapshots" / rev1
+        blobs_dir = repo_dir / "blobs"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        # Simulate HF Hub 2.7 Xet shared-store layout inside private cache_dir (R3-4: catch ImportError only)
+        raw_blob = blobs_dir / f"etag_{filename}"
+        save_file(tensors, str(raw_blob))
+        raw_bytes = raw_blob.read_bytes()
+        xet_hash = hashlib.sha256(raw_bytes).hexdigest()
+        try:
+            from huggingface_hub.utils import _shared_blobs
+        except ImportError:
+            _shared_blobs = None
+        if _shared_blobs is not None:
+            assert _shared_blobs.publish_blob_to_shared_store(
+                blob_path=str(raw_blob), xet_hash=xet_hash, cache_dir=cdir, expected_size=len(raw_bytes)
+            )
+            assert _shared_blobs.shared_blob_path(cdir, xet_hash).is_file()
+        entry = snap_dir / filename
+        os.symlink(f"../../blobs/etag_{filename}", entry)
+        return str(entry)
+
+    def _fake_download(repo_id: str, filename: str, **kwargs) -> str:
+        if filename == "model.safetensors.index.json":
+            return str(idx_file)
+        revisions_seen.append(kwargs.get("revision"))
+        if filename == sh2_name:
+            if private_dirs_seen:
+                shard1_exists_at_shard2_fetch.append(private_dirs_seen[0].exists())
+            if os.path.exists("/proc/self/maps"):
+                maps_txt = Path("/proc/self/maps").read_text(errors="ignore")
+                shard1_mapped_at_shard2_fetch.append(str(private_dirs_seen[0]) in maps_txt if private_dirs_seen else False)
+        if kwargs.get("local_files_only"):
+            cand = shared_snap / filename
+            if cand.exists():
+                return str(cand)
+            raise FileNotFoundError(filename)
+        assert kwargs.get("cache_dir") is not None, "Uncached shard must use private cache_dir when evict_hf_shards=True"
+        assert filename == sh1_name
+        return _write_private_shard(kwargs["cache_dir"], sh1_name, {k: sd[k] for k in s1_keys})
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(shared_cache)),
+        patch("transformers.AutoConfig.from_pretrained", return_value=cfg),
+        patch("huggingface_hub.hf_hub_download", side_effect=_fake_download),
+    ):
+        _, n_q = load_hf_moe_int4_streaming(
+            "org/tiny-moe", dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True
+        )
+    assert n_q == 2
+    assert len(private_dirs_seen) == 1
+    # Private temp dir created on HF cache's parent filesystem, NOT inside shared hub/
+    assert private_dirs_seen[0].parent == shared_cache.parent
+    # Shard 1 private cache dir (including Xet shared store payload) was deleted BEFORE shard 2 fetch began
+    assert shard1_exists_at_shard2_fetch == [False]
+    assert not private_dirs_seen[0].exists()
+    # S3: shard 1 was unmapped before shard 2 fetch began (guarded for platforms without /proc/self/maps)
+    if os.path.exists("/proc/self/maps"):
+        assert shard1_mapped_at_shard2_fetch == [False]
+    # All shard downloads pinned to index.json's commit revision
+    assert revisions_seen and all(r == rev1 for r in revisions_seen)
+    # Pre-existing shard 2 in user's shared cache was NEVER deleted or modified
+    assert (shared_snap / sh2_name).is_file() and b2_shared.is_file()
+    assert idx_file.is_file()
+
+    # 3. Single-shard remote fallback with evict_hf_shards=True cleans up its private temp dir too
+    single_dirs: list[Path] = []
+
+    def _fake_single(repo_id: str, filename: str, **kwargs) -> str:
+        if filename == "model.safetensors.index.json":
+            raise FileNotFoundError(filename)
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError(filename)
+        cdir = Path(kwargs["cache_dir"])
+        single_dirs.append(cdir)
+        sf = cdir / "model.safetensors"
+        save_file(sd, str(sf))
+        return str(sf)
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(shared_cache)),
+        patch("transformers.AutoConfig.from_pretrained", return_value=cfg),
+        patch("huggingface_hub.hf_hub_download", side_effect=_fake_single),
+    ):
+        _, n_q2 = load_hf_moe_int4_streaming(
+            "org/tiny-moe-single", dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True
+        )
+    assert n_q2 == 2
+    assert len(single_dirs) == 1 and not single_dirs[0].exists()
+
+    # 4. Download failure inside private cache dir cleans up the temp dir with zero leaked files
+    fail_dirs: list[Path] = []
+
+    def _fake_fail(repo_id: str, filename: str, **kwargs) -> str:
+        if filename == "model.safetensors.index.json":
+            return str(idx_file)
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError(filename)
+        cdir = Path(kwargs["cache_dir"])
+        fail_dirs.append(cdir)
+        (cdir / "partial.incomplete").write_bytes(b"partial")
+        raise RuntimeError("simulated network drop")
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(shared_cache)),
+        patch("transformers.AutoConfig.from_pretrained", return_value=cfg),
+        patch("huggingface_hub.hf_hub_download", side_effect=_fake_fail),
+    ):
+        with pytest.raises(RuntimeError, match="simulated network drop"):
+            load_hf_moe_int4_streaming(
+                "org/tiny-moe", dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True
+            )
+    assert len(fail_dirs) == 1 and not fail_dirs[0].exists()
+
+    # 5. R3-1: Single-shard parse failure (e.g. non-numeric expert ID) before streaming still cleans up staging dir
+    bad_single_dirs: list[Path] = []
+
+    def _fake_bad_single(repo_id: str, filename: str, **kwargs) -> str:
+        if filename == "model.safetensors.index.json":
+            raise FileNotFoundError(filename)
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError(filename)
+        cdir = Path(kwargs["cache_dir"])
+        bad_single_dirs.append(cdir)
+        sf = cdir / "model.safetensors"
+        save_file({"model.layers.0.mlp.experts.notanumber.gate_proj.weight": torch.zeros(2, 2)}, str(sf))
+        return str(sf)
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(shared_cache)),
+        patch("transformers.AutoConfig.from_pretrained", return_value=cfg),
+        patch("huggingface_hub.hf_hub_download", side_effect=_fake_bad_single),
+    ):
+        with pytest.raises(ValueError):
+            load_hf_moe_int4_streaming(
+                "org/tiny-moe-bad", dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True
+            )
+    assert len(bad_single_dirs) == 1 and not bad_single_dirs[0].exists()
+
+    # 6. R3-2: Symlinked HF_HUB_CACHE resolves to target volume before choosing parent; mount-point cache stages inside cache
+    from ark_gdn.distill import _make_private_hf_shard_dir, _rmtree_private_dir
+
+    real_vol = tmp_path / "other_vol" / "hf_hub"
+    real_vol.mkdir(parents=True)
+    link_vol = tmp_path / "home_dir" / "hub_link"
+    link_vol.parent.mkdir(parents=True)
+    os.symlink(real_vol, link_vol)
+    with patch("huggingface_hub.constants.HF_HUB_CACHE", str(link_vol)):
+        d_sym = Path(_make_private_hf_shard_dir())
+        try:
+            assert d_sym.parent == real_vol.parent
+        finally:
+            _rmtree_private_dir(str(d_sym))
+
+    real_stat = os.stat
+    real_vol_str = str(real_vol.resolve(strict=False))
+
+    def _fake_mount_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        if isinstance(path, (str, os.PathLike)) and os.path.normpath(os.fspath(path)) == real_vol_str:
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev + 999, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(link_vol)),
+        patch("os.stat", side_effect=_fake_mount_stat),
+    ):
+        d_mnt = Path(_make_private_hf_shard_dir())
+        try:
+            assert d_mnt.parent == real_vol
+        finally:
+            _rmtree_private_dir(str(d_mnt))
+
+    # R4-1 & R5-1: Writable cache under unwritable parent falls back to cache dir on the same volume, not /tmp
+    # (patch tempfile.mkdtemp so the test is deterministic even when running as root/container UID 0)
+    import tempfile
+
+    ro_parent = tmp_path / "ro_parent_vol"
+    ro_hub = ro_parent / "hub"
+    ro_hub.mkdir(parents=True)
+    ro_parent_str = str(ro_parent.resolve(strict=False))
+    real_mkdtemp = tempfile.mkdtemp
+
+    def _deny_parent_mkdtemp(*args, **kwargs):
+        d = kwargs.get("dir")
+        if d is not None and os.path.normpath(os.fspath(d)) == ro_parent_str:
+            raise PermissionError("simulated read-only parent")
+        return real_mkdtemp(*args, **kwargs)
+
+    with (
+        patch("huggingface_hub.constants.HF_HUB_CACHE", str(ro_hub)),
+        patch("tempfile.mkdtemp", side_effect=_deny_parent_mkdtemp),
+    ):
+        d_ro = Path(_make_private_hf_shard_dir())
+        try:
+            assert d_ro.parent == ro_hub.resolve(strict=False)
+        finally:
+            _rmtree_private_dir(str(d_ro))
+
+    # 7. R3-3: Read-only blobs/dirs are chmod-retried and deleted cleanly; unrecoverable deletion failure raises before shard 2
+    ro_dir = tmp_path / "ro_stage"
+    ro_sub = ro_dir / "blobs" / "aa"
+    ro_sub.mkdir(parents=True)
+    ro_file = ro_sub / "readonly_blob"
+    ro_file.write_bytes(b"payload")
+    os.chmod(ro_file, 0o444)
+    os.chmod(ro_sub, 0o555)
+    _rmtree_private_dir(str(ro_dir), raise_on_error=True)
+    assert not ro_dir.exists()
+
+    shard2_called = [False]
+
+    def _fake_cleanup_fail(repo_id: str, filename: str, **kwargs) -> str:
+        if filename == "model.safetensors.index.json":
+            return str(idx_file)
+        if filename == sh2_name:
+            shard2_called[0] = True
+        if kwargs.get("local_files_only"):
+            raise FileNotFoundError(filename)
+        return _write_private_shard(kwargs["cache_dir"], sh1_name, {k: sd[k] for k in s1_keys})
+
+    leaked_dirs: list[str] = []
+    real_rmtree = _rmtree_private_dir
+
+    def _fail_rmtree(path: str, *, raise_on_error: bool = True) -> None:
+        leaked_dirs.append(path)
+        if raise_on_error:
+            raise PermissionError("simulated stuck read-only payload")
+
+    try:
+        with (
+            patch("huggingface_hub.constants.HF_HUB_CACHE", str(shared_cache)),
+            patch("transformers.AutoConfig.from_pretrained", return_value=cfg),
+            patch("huggingface_hub.hf_hub_download", side_effect=_fake_cleanup_fail),
+            patch("ark_gdn.distill._rmtree_private_dir", side_effect=_fail_rmtree),
+        ):
+            with pytest.raises(PermissionError, match="simulated stuck read-only payload"):
+                load_hf_moe_int4_streaming(
+                    "org/tiny-moe", dtype=torch.float32, device=torch.device("cpu"), evict_hf_shards=True
+                )
+        assert not shard2_called[0], "Shard 2 must not start when shard 1 reclamation fails"
+    finally:
+        for d in leaked_dirs:
+            real_rmtree(d, raise_on_error=False)
+
+
+def test_moe_int4_offload_and_evict_cli_validation(tmp_path) -> None:
+    """Both CLIs reject --moe-int4-gpu-layers / --evict-hf-shards without --moe-int4 and negative gpu layers."""
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ad_dir = tmp_path / "ad"
+    ad_dir.mkdir()
+    (ad_dir / "adapter_config.json").write_text(json.dumps({"base_model_id": "dummy/model"}))
+
+    cases = [
+        (
+            [sys.executable, str(repo_root / "scripts" / "distill_side_adapter.py"), "--model", "dummy/m", "--moe-int4-gpu-layers", "4"],
+            "--moe-int4-gpu-layers requires --moe-int4",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "distill_side_adapter.py"), "--model", "dummy/m", "--moe-int4", "--moe-int4-gpu-layers", "-1"],
+            "--moe-int4-gpu-layers must be >= 0",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "distill_side_adapter.py"), "--model", "dummy/m", "--evict-hf-shards"],
+            "--evict-hf-shards requires --moe-int4",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "eval_long_context.py"), "--adapter-dir", str(ad_dir), "--moe-int4-gpu-layers", "4"],
+            "--moe-int4-gpu-layers requires --moe-int4",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "eval_long_context.py"), "--adapter-dir", str(ad_dir), "--moe-int4", "--moe-int4-gpu-layers", "-2"],
+            "--moe-int4-gpu-layers must be >= 0",
+        ),
+        (
+            [sys.executable, str(repo_root / "scripts" / "eval_long_context.py"), "--adapter-dir", str(ad_dir), "--evict-hf-shards"],
+            "--evict-hf-shards requires --moe-int4",
+        ),
+    ]
+    for cmd, expected in cases:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode != 0, f"Expected failure for {cmd}"
+        assert expected in (res.stderr + res.stdout), f"Expected {expected!r} in output:\n{res.stderr}\n{res.stdout}"

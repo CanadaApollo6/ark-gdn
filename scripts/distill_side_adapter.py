@@ -470,6 +470,8 @@ def _load_hf_teacher(
     *,
     load_in_4bit: bool = False,
     moe_int4: bool = False,
+    moe_gpu_layers: int | None = None,
+    evict_hf_shards: bool = False,
     peft_lora: str | None = None,
     peft_lora_revision: str | None = None,
     peft_lora_sha256: str | None = None,
@@ -481,10 +483,21 @@ def _load_hf_teacher(
 
     if load_in_4bit and moe_int4:
         raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
+    if not moe_int4 and moe_gpu_layers is not None:
+        raise ValueError("--moe-int4-gpu-layers requires --moe-int4")
+    if not moe_int4 and evict_hf_shards:
+        raise ValueError("--evict-hf-shards requires --moe-int4")
 
     if moe_int4:
         target_dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, n_q = load_hf_moe_int4_streaming(model_id, dtype=dtype, device=target_dev, group_size=32)
+        model, n_q = load_hf_moe_int4_streaming(
+            model_id,
+            dtype=dtype,
+            device=target_dev,
+            group_size=32,
+            moe_gpu_layers=moe_gpu_layers,
+            evict_hf_shards=evict_hf_shards,
+        )
         print(
             f"Stream-loaded {model_id} and quantized {n_q} frozen 3D MoE expert layers to symmetric INT4 (gs=32) on {target_dev}.",
             flush=True,
@@ -617,6 +630,17 @@ def main() -> None:
         help="Quantize frozen 3D MoE experts to symmetric INT4 (gs=32) while keeping attention/linear_attention/lm_head in BF16 (fits 35B MoE in ~20.5 GB VRAM)",
     )
     p.add_argument(
+        "--moe-int4-gpu-layers",
+        type=int,
+        default=None,
+        help="With --moe-int4, keep the first N MoE expert layers on GPU and offload remaining MoE layers to CPU RAM (default: all on GPU)",
+    )
+    p.add_argument(
+        "--evict-hf-shards",
+        action="store_true",
+        help="With --moe-int4 on remote HF repos, stage each uncached safetensors shard in an exclusive temp cache dir and delete it immediately after streaming",
+    )
+    p.add_argument(
         "--peft-lora",
         default=None,
         help="Optional HF repo or local dir of a PEFT LoRA adapter to merge (or wrap on 4-bit) into the frozen teacher before distillation",
@@ -676,6 +700,13 @@ def main() -> None:
         raise ValueError("--load-in-4bit requires CUDA")
     if args.load_in_4bit and args.moe_int4:
         raise ValueError("Pass either --load-in-4bit or --moe-int4, not both")
+    if args.moe_int4_gpu_layers is not None:
+        if not args.moe_int4:
+            raise ValueError("--moe-int4-gpu-layers requires --moe-int4")
+        if args.moe_int4_gpu_layers < 0:
+            raise ValueError(f"--moe-int4-gpu-layers must be >= 0, got {args.moe_int4_gpu_layers}")
+    if args.evict_hf_shards and not args.moe_int4:
+        raise ValueError("--evict-hf-shards requires --moe-int4")
     if args.peft_lora is not None and not args.peft_lora.strip():
         raise ValueError("--peft-lora cannot be blank")
     raw_peft_lora = args.peft_lora.strip() if args.peft_lora is not None else None
@@ -802,6 +833,8 @@ def main() -> None:
         dtype=dtype,
         load_in_4bit=args.load_in_4bit,
         moe_int4=args.moe_int4,
+        moe_gpu_layers=args.moe_int4_gpu_layers,
+        evict_hf_shards=args.evict_hf_shards,
         peft_lora=peft_lora,
         peft_lora_revision=peft_lora_revision,
         peft_lora_sha256=peft_lora_sha256,
@@ -1122,6 +1155,7 @@ def main() -> None:
         "router_hnov_scale": student.config.router_hnov_scale,
         "load_in_4bit": args.load_in_4bit,
         "moe_int4": args.moe_int4,
+        "moe_int4_gpu_layers": args.moe_int4_gpu_layers,
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,
