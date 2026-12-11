@@ -2474,6 +2474,16 @@ def test_int4_moe_chunked_and_cpu_offload_forward_backward_and_stage3(tmp_path) 
     with torch.no_grad():
         deq_exp.gate_up_proj.copy_(_dequant_int4_3d(q_gpu.gu_q, q_gpu.gu_s, 32).float())
         deq_exp.down_proj.copy_(_dequant_int4_3d(q_gpu.dn_q, q_gpu.dn_s, 32).float())
+    if DEVICE.type == "cuda":
+        # Verify Triton CUDA INT4 dequant is bit-exact against CPU PyTorch reference
+        assert torch.equal(
+            _dequant_int4_3d(q_gpu.gu_q, q_gpu.gu_s, 32).cpu(),
+            _dequant_int4_3d(q_gpu.gu_q.cpu(), q_gpu.gu_s.cpu(), 32),
+        )
+        assert torch.equal(
+            _dequant_int4_3d(q_gpu.dn_q, q_gpu.dn_s, 32).cpu(),
+            _dequant_int4_3d(q_gpu.dn_q.cpu(), q_gpu.dn_s.cpu(), 32),
+        )
 
     # Test (a) all-hit (8/8 experts), (b) partial-hit (3/8 experts), (c) inactive/out-of-range slots
     cases = [

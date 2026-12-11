@@ -1484,10 +1484,57 @@ def _pack_int4_3d(w: torch.Tensor, group_size: int = 32) -> tuple[torch.Tensor, 
     return packed.contiguous(), scale.to(torch.bfloat16).contiguous()
 
 
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _dequant_int4_bf16_kernel(
+        packed_ptr,
+        scale_ptr,
+        out_ptr,
+        n_bytes,
+        half_gs: _tl.constexpr,
+        BLOCK_BYTES: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0).to(_tl.int64)
+        offs = pid * BLOCK_BYTES + _tl.arange(0, BLOCK_BYTES).to(_tl.int64)
+        mask = offs < n_bytes
+        b = _tl.load(packed_ptr + offs, mask=mask, other=0).to(_tl.int32)
+        lo = ((b & 0x0F) - 8).to(_tl.bfloat16)
+        hi = (((b >> 4) & 0x0F) - 8).to(_tl.bfloat16)
+        sc = _tl.load(scale_ptr + (offs // half_gs), mask=mask, other=0.0).to(_tl.bfloat16)
+        _tl.store(out_ptr + offs * 2, lo * sc, mask=mask)
+        _tl.store(out_ptr + offs * 2 + 1, hi * sc, mask=mask)
+
+    _HAS_TRITON_INT4_DEQUANT = True
+except Exception:
+    _dequant_int4_bf16_kernel = None
+    _HAS_TRITON_INT4_DEQUANT = False
+
+
 def _dequant_int4_3d(packed: torch.Tensor, scale: torch.Tensor, group_size: int) -> torch.Tensor:
     """Unpack symmetric INT4 `[K, Out, In // 2]` uint8 + `[K, Out, In // gs]` bf16 -> `[K, Out, In]` bf16."""
     k_cnt, out_dim, half_in = packed.shape
     in_dim = half_in * 2
+    if (
+        _HAS_TRITON_INT4_DEQUANT
+        and packed.is_cuda
+        and scale.is_cuda
+        and scale.dtype == torch.bfloat16
+        and packed.numel() > 0
+        and group_size > 0
+        and group_size % 2 == 0
+        and in_dim % group_size == 0
+    ):
+        p_c = packed.contiguous()
+        s_c = scale.contiguous()
+        out = torch.empty((k_cnt, out_dim, in_dim), dtype=torch.bfloat16, device=packed.device)
+        n_bytes = p_c.numel()
+        block = 1024
+        grid = ((n_bytes + block - 1) // block,)
+        _dequant_int4_bf16_kernel[grid](p_c, s_c, out, n_bytes, group_size // 2, block)
+        return out
     lo = (packed & 0x0F).to(torch.int8) - 8
     hi = (packed >> 4).to(torch.int8) - 8
     q = torch.stack((lo, hi), dim=-1).reshape(k_cnt, out_dim, in_dim // group_size, group_size)
