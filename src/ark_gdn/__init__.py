@@ -1,5 +1,6 @@
 """Ark v2 (Ark-GDN): Per-token Attention Routing between Packed Softmax and Gated DeltaNet."""
 
+from ark_gdn.aux_loss import sadl_capacity_diagnostics
 from ark_gdn.block_exit import (
     BlockExitArkCache,
     BlockExitArkGDNForCausalLM,
@@ -8,6 +9,12 @@ from ark_gdn.block_exit import (
 )
 from ark_gdn.cache import PagedArkCache
 from ark_gdn.config import ArkGDNConfig
+from ark_gdn.distill import (
+    compute_teacher_tlce_weights,
+    find_bf16_moe_router_params,
+    inject_mixed_boundary_repetitions,
+    stage3b_kl_anchored_sft,
+)
 from ark_gdn.layer import ArkGDNLayer
 from ark_gdn.model import ArkGDNForCausalLM
 
@@ -20,4 +27,9 @@ __all__ = [
     "BlockExitArkGDNLayer",
     "BlockExitArkGDNForCausalLM",
     "BlockExitArkCache",
+    "sadl_capacity_diagnostics",
+    "compute_teacher_tlce_weights",
+    "inject_mixed_boundary_repetitions",
+    "find_bf16_moe_router_params",
+    "stage3b_kl_anchored_sft",
 ]

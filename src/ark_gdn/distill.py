@@ -7,13 +7,16 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from ark_gdn.aux_loss import sadl_capacity_diagnostics
 
 from ark_gdn.block_exit import (
     BlockExitArkGDNForCausalLM,
@@ -251,7 +254,7 @@ def convert_hf_causal_lm(
 
 
 class _ChunkedLogitKL(torch.autograd.Function):
-    """Exact token-mean KL + optional causal CE without materializing full FP32 [B, T, V] intermediates."""
+    """Exact token-mean (or weighted) KL + optional causal CE without materializing full FP32 [B, T, V]."""
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -259,54 +262,77 @@ class _ChunkedLogitKL(torch.autograd.Function):
         student_logits: torch.Tensor,
         teacher_logits: torch.Tensor,
         ce_targets: torch.Tensor | None,
+        norm_token_weights: torch.Tensor | None,
         kl_weight: float,
+        ce_weight: float = 1.0,
+        kl_denom: float | None = None,
+        ce_denom: float | None = None,
         chunk_tokens: int = 256,
     ) -> torch.Tensor:
         s_flat = student_logits.reshape(-1, student_logits.shape[-1])
         t_flat = teacher_logits.reshape(-1, teacher_logits.shape[-1])
         y_flat = ce_targets.reshape(-1) if ce_targets is not None else None
+        w_flat = norm_token_weights.reshape(-1).float() if norm_token_weights is not None else None
         n_kl = s_flat.shape[0]
         n_ce = int((y_flat != -100).sum().item()) if y_flat is not None else 0
+
+        eff_kl_denom = 1.0 if w_flat is not None else (float(max(n_kl, 1)) if kl_denom is None else float(kl_denom))
+        eff_ce_denom = float(n_ce) if ce_denom is None else float(ce_denom)
 
         kl_sum = torch.zeros((), device=student_logits.device, dtype=torch.float32)
         ce_sum = torch.zeros((), device=student_logits.device, dtype=torch.float32)
         for start in range(0, n_kl, chunk_tokens):
             end = min(start + chunk_tokens, n_kl)
             log_q = F.log_softmax(s_flat[start:end].float(), dim=-1)
-            p = F.softmax(t_flat[start:end].float(), dim=-1)
-            kl_sum = kl_sum + F.kl_div(log_q, p, reduction="sum")
-            if y_flat is not None and n_ce > 0:
+            if kl_weight != 0.0:
+                p = F.softmax(t_flat[start:end].float(), dim=-1)
+                if w_flat is None:
+                    kl_sum = kl_sum + F.kl_div(log_q, p, reduction="sum")
+                else:
+                    kl_tok = F.kl_div(log_q, p, reduction="none").sum(dim=-1)
+                    kl_sum = kl_sum + (kl_tok * w_flat[start:end]).sum()
+            if y_flat is not None and n_ce > 0 and ce_weight != 0.0:
                 ce_sum = ce_sum + F.nll_loss(log_q, y_flat[start:end], ignore_index=-100, reduction="sum")
 
-        ctx.save_for_backward(student_logits, teacher_logits, ce_targets)
+        ctx.save_for_backward(student_logits, teacher_logits, ce_targets, norm_token_weights)
         ctx.kl_weight = kl_weight
+        ctx.ce_weight = ce_weight
+        ctx.eff_kl_denom = eff_kl_denom
+        ctx.eff_ce_denom = eff_ce_denom
         ctx.n_ce = n_ce
         ctx.chunk_tokens = chunk_tokens
-        total = kl_weight * (kl_sum / max(n_kl, 1))
-        if y_flat is not None and n_ce > 0:
-            total = total + (ce_sum / n_ce)
+        total = kl_weight * (kl_sum / eff_kl_denom)
+        if y_flat is not None and n_ce > 0 and ce_weight != 0.0:
+            total = total + ce_weight * (ce_sum / eff_ce_denom)
         return total
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):  # type: ignore[override]
-        student_logits, teacher_logits, ce_targets = ctx.saved_tensors
+        student_logits, teacher_logits, ce_targets, norm_token_weights = ctx.saved_tensors
         chunk_tokens = ctx.chunk_tokens
         s_flat = student_logits.reshape(-1, student_logits.shape[-1])
         t_flat = teacher_logits.reshape(-1, teacher_logits.shape[-1])
         y_flat = ce_targets.reshape(-1) if ce_targets is not None else None
+        w_flat = norm_token_weights.reshape(-1).float() if norm_token_weights is not None else None
         n_kl = s_flat.shape[0]
         n_ce = ctx.n_ce
 
         grad_flat = torch.empty_like(s_flat)
         g = grad_output.float()
-        kl_scale = g * ctx.kl_weight / max(n_kl, 1)
-        ce_scale = g / n_ce if n_ce > 0 else None
+        kl_scale = g * ctx.kl_weight / ctx.eff_kl_denom
+        ce_scale = (g * ctx.ce_weight / ctx.eff_ce_denom) if (n_ce > 0 and ctx.ce_weight != 0.0) else None
 
         for start in range(0, n_kl, chunk_tokens):
             end = min(start + chunk_tokens, n_kl)
             q = F.softmax(s_flat[start:end].float(), dim=-1)
-            p = F.softmax(t_flat[start:end].float(), dim=-1)
-            grad_c = (q - p) * kl_scale
+            if ctx.kl_weight != 0.0:
+                p = F.softmax(t_flat[start:end].float(), dim=-1)
+                if w_flat is None:
+                    grad_c = (q - p) * kl_scale
+                else:
+                    grad_c = (q - p) * (kl_scale * w_flat[start:end].unsqueeze(-1))
+            else:
+                grad_c = torch.zeros_like(q)
             if y_flat is not None and ce_scale is not None:
                 y_c = y_flat[start:end]
                 valid = y_c != -100
@@ -315,7 +341,7 @@ class _ChunkedLogitKL(torch.autograd.Function):
                     grad_c[idx] += q[idx] * ce_scale
                     grad_c[idx, y_c[idx]] -= ce_scale
             grad_flat[start:end] = grad_c.to(s_flat.dtype)
-        return grad_flat.view_as(student_logits), None, None, None, None
+        return grad_flat.view_as(student_logits), None, None, None, None, None, None, None, None
 
 
 def chunked_logit_kl(
@@ -324,15 +350,448 @@ def chunked_logit_kl(
     *,
     labels: torch.Tensor | None = None,
     kl_weight: float = 1.0,
+    ce_weight: float = 1.0,
+    token_weights: torch.Tensor | None = None,
+    kl_denom: float | None = None,
+    ce_denom: float | None = None,
     chunk_tokens: int = 256,
 ) -> torch.Tensor:
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError(
+            f"student_logits shape {tuple(student_logits.shape)} != teacher_logits shape {tuple(teacher_logits.shape)}"
+        )
+    if kl_denom is not None and (not math.isfinite(kl_denom) or kl_denom <= 0.0):
+        raise ValueError(f"kl_denom must be finite and > 0, got {kl_denom}")
+    if ce_denom is not None and (not math.isfinite(ce_denom) or ce_denom <= 0.0):
+        raise ValueError(f"ce_denom must be finite and > 0, got {ce_denom}")
     ce_targets: torch.Tensor | None = None
     if labels is not None:
+        if labels.shape != student_logits.shape[:2]:
+            raise ValueError(
+                f"labels shape {tuple(labels.shape)} != logits prefix shape {tuple(student_logits.shape[:2])}"
+            )
         ce_targets = torch.full_like(labels, -100)
         ce_targets[:, :-1] = labels[:, 1:]
+    w_normed: torch.Tensor | None = None
+    if token_weights is not None:
+        if token_weights.shape != student_logits.shape[:2]:
+            raise ValueError(
+                f"token_weights shape {tuple(token_weights.shape)} != logits prefix shape {tuple(student_logits.shape[:2])}"
+            )
+        w_f64 = token_weights.detach().to(device=student_logits.device, dtype=torch.float64)
+        if not torch.isfinite(w_f64).all() or bool((w_f64 < 0.0).any().item()):
+            raise ValueError("token_weights must be finite and non-negative")
+        # Normalize in FP64 before FP32 multiply so extreme finite weights (up to 1e38+) never overflow.
+        if kl_denom is not None:
+            w_normed = (w_f64 / float(kl_denom)).to(dtype=torch.float32)
+        else:
+            w_max = float(w_f64.max().item()) if w_f64.numel() > 0 else 0.0
+            if w_max <= 0.0:
+                raise ValueError("token_weights sum must be finite and > 0, got 0.0")
+            w_rel = w_f64 / w_max
+            w_normed = (w_rel / w_rel.sum()).to(dtype=torch.float32)
     return _ChunkedLogitKL.apply(  # type: ignore[return-value]
-        student_logits, teacher_logits.detach(), ce_targets, float(kl_weight), chunk_tokens
+        student_logits,
+        teacher_logits.detach(),
+        ce_targets,
+        w_normed,
+        float(kl_weight),
+        float(ce_weight),
+        kl_denom,
+        ce_denom,
+        chunk_tokens,
     )
+
+
+@torch.no_grad()
+def compute_teacher_tlce_weights(
+    full_logits: torch.Tensor,
+    local_logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    *,
+    local_window: int,
+    threshold: float = 1.0,
+    max_weight: float = 5.0,
+    chunk_tokens: int = 256,
+) -> torch.Tensor:
+    """Teacher-TLCE (`arXiv:2611.32969`) per-token KL importance weights.
+
+    Computes the full-vs-local teacher next-token log-probability gain
+    `Delta_i = log p_full(y_i | x_{<=i}) - log p_local(y_i | x_{<=i})` in chunks of
+    `chunk_tokens` without materializing `[B, T, V]` FP32 intermediates.
+    Positions strictly outside the local window (`i >= local_window`, `i < T - 1`) with
+    `Delta_i > threshold` receive `w_i = min(exp(Delta_i), max_weight)`; all other positions
+    receive `1.0`.
+    """
+    if full_logits.ndim != 3 or full_logits.shape != local_logits.shape:
+        raise ValueError(
+            f"full_logits {tuple(full_logits.shape)} and local_logits {tuple(local_logits.shape)} must be matching [B, T, V]"
+        )
+    if input_ids.shape != full_logits.shape[:2]:
+        raise ValueError(
+            f"input_ids shape {tuple(input_ids.shape)} != logits prefix shape {tuple(full_logits.shape[:2])}"
+        )
+    if local_window < 0:
+        raise ValueError(f"local_window must be >= 0, got {local_window}")
+    if not math.isfinite(threshold) or threshold < 0.0:
+        raise ValueError(f"tlce_threshold must be finite and >= 0, got {threshold}")
+    if not math.isfinite(max_weight) or max_weight < 1.0:
+        raise ValueError(f"tlce_max_weight must be finite and >= 1.0, got {max_weight}")
+    if chunk_tokens < 1:
+        raise ValueError(f"chunk_tokens must be >= 1, got {chunk_tokens}")
+
+    B, T, _ = full_logits.shape
+    out_dtype = torch.float64 if max_weight > 3e38 else torch.float32
+    weights = torch.ones((B, T), device=full_logits.device, dtype=out_dtype)
+    start_pos = min(local_window, max(T - 1, 0))
+    if T <= 1 or start_pos >= T - 1:
+        return weights
+
+    log_max_w = math.log(max_weight)
+    for t0 in range(start_pos, T - 1, chunk_tokens):
+        t1 = min(t0 + chunk_tokens, T - 1)
+        targets = input_ids[:, t0 + 1 : t1 + 1].to(device=full_logits.device, dtype=torch.long).unsqueeze(-1)
+        lp_full = F.log_softmax(full_logits[:, t0:t1, :].float(), dim=-1).gather(-1, targets).squeeze(-1)
+        lp_local = F.log_softmax(local_logits[:, t0:t1, :].float(), dim=-1).gather(-1, targets).squeeze(-1)
+        delta = (lp_full - lp_local).double()
+        w_chunk = torch.where(
+            delta > threshold,
+            torch.exp(delta.clamp(max=log_max_w)),
+            torch.ones_like(delta),
+        ).to(dtype=out_dtype)
+        weights[:, t0:t1] = w_chunk
+    return weights
+
+
+def inject_mixed_boundary_repetitions(
+    batch_ids: torch.Tensor,
+    *,
+    ratio: float = 0.10,
+    span_len: int = 64,
+    min_gap: int = 64,
+    sentence_end_ids: tuple[int, ...] = (),
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Inject mixed-boundary in-context span repetitions (`arXiv:2611.32969`).
+
+    Does not mutate `batch_ids`. Selects sequences independently with probability `ratio`
+    and copies a `span_len`-token span from an earlier offset to a uniformly sampled
+    early/mid/late destination `dst_start in [span_len + min_gap, T - span_len]`.
+    When `sentence_end_ids` is provided, mixes ~50% sentence-aligned source starts
+    (immediately following a token in `sentence_end_ids`) with ~50% arbitrary non-boundary
+    source starts so linear/recurrent recall learns both semantic and arbitrary KV boundaries.
+
+    Returns:
+        `(augmented_ids, copy_mask)` where `copy_mask[b, pos]` is `True` on injected target spans.
+    """
+    if batch_ids.ndim != 2 or batch_ids.shape[0] == 0 or batch_ids.shape[1] == 0:
+        raise ValueError(f"batch_ids must be a non-empty 2D tensor [B, T], got {tuple(batch_ids.shape)}")
+    if not math.isfinite(ratio) or not (0.0 <= ratio <= 1.0):
+        raise ValueError(f"ratio must be in [0, 1], got {ratio}")
+    if span_len < 1:
+        raise ValueError(f"span_len must be >= 1, got {span_len}")
+    if min_gap < 0:
+        raise ValueError(f"min_gap must be >= 0, got {min_gap}")
+
+    B, T = batch_ids.shape
+    out = batch_ids.clone()
+    copy_mask = torch.zeros((B, T), device=batch_ids.device, dtype=torch.bool)
+    min_dst = span_len + min_gap
+    max_dst = T - span_len
+    if ratio == 0.0 or max_dst < min_dst:
+        return out, copy_mask
+
+    rng_dev = generator.device if generator is not None else torch.device("cpu")
+    select_draws = torch.rand(B, device=rng_dev, generator=generator).tolist()
+    mode_draws = torch.rand(B, device=rng_dev, generator=generator).tolist()
+    end_set = frozenset(int(tid) for tid in sentence_end_ids)
+
+    for b in range(B):
+        if select_draws[b] >= ratio:
+            continue
+        dst_start = int(torch.randint(min_dst, max_dst + 1, (1,), device=rng_dev, generator=generator).item())
+        max_src = dst_start - min_gap - span_len
+
+        want_sentence = bool(end_set) and (mode_draws[b] < 0.5)
+        src_start: int | None = None
+        if end_set and max_src >= 1:
+            row_prefix = out[b, :max_src].detach().cpu().tolist()
+            sent_starts = [p for p in range(1, max_src + 1) if int(row_prefix[p - 1]) in end_set]
+            if want_sentence and sent_starts:
+                pick = int(torch.randint(0, len(sent_starts), (1,), device=rng_dev, generator=generator).item())
+                src_start = sent_starts[pick]
+            elif not want_sentence:
+                sent_set = set(sent_starts)
+                arb_starts = [p for p in range(0, max_src + 1) if p not in sent_set]
+                if arb_starts:
+                    pick = int(torch.randint(0, len(arb_starts), (1,), device=rng_dev, generator=generator).item())
+                    src_start = arb_starts[pick]
+
+        if src_start is None:
+            src_start = int(torch.randint(0, max_src + 1, (1,), device=rng_dev, generator=generator).item())
+
+        out[b, dst_start : dst_start + span_len] = out[b, src_start : src_start + span_len].clone()
+        copy_mask[b, dst_start : dst_start + span_len] = True
+
+    return out, copy_mask
+
+
+_MOE_ROUTER_PARENT_NAMES = frozenset(
+    {"mlp", "moe", "block_sparse_moe", "sparse_moe", "feed_forward", "ffn", "shared_moe"}
+)
+_MOE_ROUTER_LEAF_NAMES = frozenset({"gate", "router"})
+_MOE_ROUTER_CLASS_SUFFIXES = ("TopKRouter", "TopkRouter", "MoEGate", "MoeGate", "Router")
+_QUANT_MARKERS = (
+    "quant_state",
+    "qweight",
+    "weight_q",
+    "scales",
+    "qzeros",
+    "CB",
+    "SCB",
+    "quant_type",
+    "compress_statistics",
+)
+_TRANSIENT_BUFFER_LEAVES = frozenset({"_cos", "_sin", "total_tokens", "kept_per_head", "mean_score_sum"})
+
+
+def _is_unquantized_router_param(p: object) -> bool:
+    """Return True iff `p` is a plain unquantized BF16/FP32 `nn.Parameter` (excludes FP16 & quant wrappers)."""
+    if type(p) is not nn.Parameter:
+        return False
+    if any(hasattr(p, attr) for attr in _QUANT_MARKERS):
+        return False
+    if p.is_meta or p.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    return True
+
+
+def find_bf16_moe_router_params(model: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    """Return unquantized `bf16`/`fp32` 2D MoE router parameters safe to co-adapt.
+
+    Recognizes both `nn.Linear` MoE gates and HF custom MoE router modules (e.g.
+    `Qwen3_5MoeTopKRouter`, `Qwen3MoeTopKRouter`, `Qwen4ExpTextTopKRouter`, `MixtralTopKRouter`).
+    Explicitly excludes:
+      - Ark-GDN `.mixer.` modules and non-MoE dense MLP blocks (parent must be an MoE container),
+      - quantized modules or parameter-level quantized weights (`quant_state`, `qweight`, etc.),
+      - unsupported `float16` router parameters (which overflow unscaled AdamW without GradScaler),
+      - any router parameter tied to or sharing storage with a non-router frozen backbone parameter.
+    Deduplicates returned parameters by parameter identity and storage so shared gates are optimized once.
+    """
+    # Enumerate duplicate module paths (remove_duplicate=False) so legitimately shared gate modules
+    # are discovered at every alias path instead of being falsely rejected as backbone aliases (S2).
+    named_mods_list = list(model.named_modules(remove_duplicate=False))
+    named_mods = dict(named_mods_list)
+
+    # Build complete identity & storage ownership maps over ALL parameters and buffers (including aliases).
+    id_owners: dict[int, set[str]] = {}
+    ptr_param_ids: dict[tuple[torch.device, int], set[int]] = {}
+    for pname, p in model.named_parameters(remove_duplicate=False):
+        id_owners.setdefault(id(p), set()).add(pname)
+        if not p.is_meta:
+            try:
+                st = p.untyped_storage()
+                if st.nbytes() > 0:
+                    ptr_param_ids.setdefault((p.device, st.data_ptr()), set()).add(id(p))
+            except Exception:
+                pass
+
+    buffer_ptrs: set[tuple[torch.device, int]] = set()
+    for _, buf in model.named_buffers(remove_duplicate=False):
+        if not buf.is_meta:
+            try:
+                st = buf.untyped_storage()
+                if st.nbytes() > 0:
+                    buffer_ptrs.add((buf.device, st.data_ptr()))
+            except Exception:
+                pass
+
+    raw_candidates: list[tuple[str, nn.Parameter]] = []
+    for mod_name, mod in named_mods_list:
+        if not mod_name or ".mixer." in mod_name or mod_name.endswith(".mixer"):
+            continue
+        parts = mod_name.split(".")
+        if len(parts) < 2 or parts[-1] not in _MOE_ROUTER_LEAF_NAMES:
+            continue
+        if parts[-2] not in _MOE_ROUTER_PARENT_NAMES:
+            continue
+
+        parent_name = mod_name.rpartition(".")[0]
+        parent = named_mods.get(parent_name)
+        if parent is None:
+            continue
+        parent_cls = type(parent).__name__.lower()
+        if not (hasattr(parent, "experts") or ("moe" in parent_cls)):
+            continue
+
+        mod_cls = type(mod).__name__
+        if type(mod) is not nn.Linear and not mod_cls.endswith(_MOE_ROUTER_CLASS_SUFFIXES):
+            continue
+        if any(hasattr(mod, attr) for attr in _QUANT_MARKERS):
+            continue
+
+        w = getattr(mod, "weight", None)
+        if not _is_unquantized_router_param(w) or w.ndim != 2:  # type: ignore[union-attr]
+            continue
+        raw_candidates.append((f"{mod_name}.weight", w))  # type: ignore[arg-type]
+
+        b = getattr(mod, "bias", None)
+        if b is not None and _is_unquantized_router_param(b) and b.ndim == 1:
+            raw_candidates.append((f"{mod_name}.bias", b))
+
+    candidate_names = {pname for pname, _ in raw_candidates}
+    found: list[tuple[str, nn.Parameter]] = []
+    seen_ids: set[int] = set()
+    for pname, p in raw_candidates:
+        # Reject if the parameter is referenced anywhere outside the validated router candidate set.
+        if not id_owners.get(id(p), {pname}).issubset(candidate_names):
+            continue
+        # Reject if storage overlaps any buffer OR any distinct nn.Parameter object (S2).
+        if not p.is_meta:
+            try:
+                st = p.untyped_storage()
+                if st.nbytes() > 0:
+                    ptr_key = (p.device, st.data_ptr())
+                    if ptr_key in buffer_ptrs:
+                        continue
+                    if len(ptr_param_ids.get(ptr_key, {id(p)})) > 1:
+                        continue
+            except Exception:
+                continue
+        if id(p) in seen_ids:
+            continue
+        seen_ids.add(id(p))
+        found.append((pname, p))
+    return found
+
+
+def _normalize_step_tlce_weights(raw_weights: list[torch.Tensor]) -> tuple[list[torch.Tensor], float]:
+    """Rescale microbatch TLCE weights in FP64 by global max so FP32 multiply never overflows (S4)."""
+    w_f64 = [w.detach().to(device="cpu", dtype=torch.float64) for w in raw_weights]
+    g_max = max(float(w.max().item()) for w in w_f64 if w.numel() > 0)
+    if not math.isfinite(g_max) or g_max <= 0.0:
+        raise ValueError(f"step TLCE weights max must be finite and > 0, got {g_max}")
+    rel = [w / g_max for w in w_f64]
+    total_rel = sum(float(w.sum().item()) for w in rel)
+    return [w.to(dtype=torch.float32) for w in rel], total_rel
+
+
+def _forward_local_teacher_logits(
+    local_teacher: nn.Module | None,
+    teacher: nn.Module | None,
+    student: BlockExitArkGDNForCausalLM,
+    input_ids: torch.Tensor,
+) -> torch.Tensor:
+    """Run the matching local-window teacher forward pass, forcing `window_only` on BlockExit models (S6)."""
+    if local_teacher is not None:
+        if isinstance(local_teacher, BlockExitArkGDNForCausalLM):
+            return local_teacher(input_ids, force_routing="window_only").detach()
+        return _extract_model_logits(local_teacher(input_ids)).detach()
+    if teacher is not None:
+        assert isinstance(teacher, BlockExitArkGDNForCausalLM)
+        return teacher(input_ids, force_routing="window_only").detach()
+    return student(input_ids, force_routing="window_only").detach()
+
+
+def _resolve_tlce_local_window(
+    student: BlockExitArkGDNForCausalLM,
+    teacher: nn.Module | None,
+    local_teacher: nn.Module | None,
+    tlce_local_window: int | None = None,
+) -> int:
+    if tlce_local_window is not None:
+        if tlce_local_window < 0:
+            raise ValueError(f"tlce_local_window must be >= 0, got {tlce_local_window}")
+        return int(tlce_local_window)
+    if isinstance(local_teacher, BlockExitArkGDNForCausalLM):
+        return int(local_teacher.config.local_window)
+    if isinstance(teacher, BlockExitArkGDNForCausalLM):
+        return int(teacher.config.local_window)
+    return int(student.config.local_window)
+
+
+def _extract_model_logits(out: object) -> torch.Tensor:
+    if isinstance(out, torch.Tensor):
+        return out
+    logits = getattr(out, "logits", None)
+    if isinstance(logits, torch.Tensor):
+        return logits
+    raise TypeError(f"Expected Tensor or output with `.logits`, got {type(out).__name__}")
+
+
+def _validate_tlce_teacher_pair(
+    teacher: nn.Module | None,
+    local_teacher: nn.Module | None,
+    teacher_tlce: bool,
+    tlce_threshold: float,
+    tlce_max_weight: float,
+) -> None:
+    if not teacher_tlce:
+        return
+    if not math.isfinite(tlce_threshold) or tlce_threshold < 0.0:
+        raise ValueError(f"tlce_threshold must be finite and >= 0, got {tlce_threshold}")
+    if not math.isfinite(tlce_max_weight) or tlce_max_weight < 1.0:
+        raise ValueError(f"tlce_max_weight must be finite and >= 1.0, got {tlce_max_weight}")
+    if teacher is not None and local_teacher is None and not isinstance(teacher, BlockExitArkGDNForCausalLM):
+        raise ValueError(
+            "teacher_tlce=True with an external non-BlockExit teacher requires an explicit matching "
+            "`local_teacher` (cannot compare external teacher logits against student window_only logits)"
+        )
+
+
+def _tensor_sha256(t: torch.Tensor) -> str:
+    """Bit-exact SHA-256 digest of a tensor's shape, dtype, and raw bytes in bounded CPU chunks."""
+    h = hashlib.sha256()
+    h.update(f"{tuple(t.shape)}|{t.dtype}|".encode("ascii"))
+    flat = t.detach().reshape(-1)
+    chunk_elems = 16 * 1024 * 1024
+    for start in range(0, flat.numel(), chunk_elems):
+        part = flat[start : start + chunk_elems].to(device="cpu").contiguous()
+        h.update(part.view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+def _snapshot_frozen_digests(model: nn.Module) -> dict[str, str]:
+    """Compute SHA-256 checksums for every frozen parameter (`requires_grad=False`) and weight buffer."""
+    digests: dict[str, str] = {}
+    for name, p in model.named_parameters(remove_duplicate=False):
+        if not p.requires_grad:
+            digests[f"param:{name}"] = _tensor_sha256(p)
+    for name, buf in model.named_buffers(remove_duplicate=False):
+        leaf = name.rsplit(".", 1)[-1]
+        if buf.numel() == 0 or leaf in _TRANSIENT_BUFFER_LEAVES:
+            continue
+        digests[f"buffer:{name}"] = _tensor_sha256(buf)
+    return digests
+
+
+@contextmanager
+def _with_frozen_router_snapshot(orig_router_state: list[tuple[nn.Parameter, torch.Tensor]]):
+    """Temporarily restore original MoE router weights during no-grad teacher passes."""
+    if not orig_router_state:
+        yield
+        return
+    saved_live = [(p, p.detach().clone()) for p, _ in orig_router_state]
+    with torch.no_grad():
+        for p, orig in orig_router_state:
+            p.data.copy_(orig)
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for p, live in saved_live:
+                p.data.copy_(live)
+
+
+def _format_sadl_summary(diag: dict[str, float]) -> str:
+    parts = [f"k_exc={diag['k_exc']:.3f}", f"cen={diag['centered_energy_fraction']:.3f}"]
+    if "k_tr" in diag:
+        parts.append(f"k_tr={diag['k_tr']:.3f}")
+    if diag.get("dc_collapse_warning", 0.0) > 0.0:
+        parts.append("WARN:dc_collapse")
+    if diag.get("rank_collapse_warning", 0.0) > 0.0:
+        parts.append("WARN:rank_collapse")
+    return " ".join(parts)
 
 
 def _set_trainable(model: ArkGDNForCausalLM, patterns: tuple[str, ...]) -> list[nn.Parameter]:
@@ -353,6 +812,7 @@ class DistillStageMetrics:
     start_loss: float
     end_loss: float
     realized_kv_fraction: float
+    sadl_history: list[dict[str, float]] = field(default_factory=list)
 
 
 def stage1_gdn_transfer(
@@ -895,6 +1355,7 @@ def stage1_block_exit_transfer(
     amp_dtype: torch.dtype | None = None,
     start_step: int = 0,
     log_every: int = 0,
+    sadl_diag_every: int = 0,
     on_step_end: Callable[[int, float], None] | None = None,
 ) -> DistillStageMetrics:
     """Stage 1: O(1)-layer-VRAM parallel per-layer distillation of the Block-Exit Ark-GDN side-adapter.
@@ -904,6 +1365,8 @@ def stage1_block_exit_transfer(
       2. Complementary W-delayed signed-V GDN against exact teacher dropped-set output `O_D(t)`.
       3. Exact partition-ratio merge gate against full teacher attention output `O_full(t)`.
     """
+    if sadl_diag_every < 0:
+        raise ValueError(f"sadl_diag_every must be >= 0, got {sadl_diag_every}")
     cfg = student.config
     if start_step >= max_steps:
         return DistillStageMetrics(
@@ -927,6 +1390,7 @@ def stage1_block_exit_transfer(
     first_loss = 0.0
     last_loss = 0.0
     steps = 0
+    sadl_history: list[dict[str, float]] = []
     t_start = time.perf_counter()
 
     for input_ids in itertools.islice(batches, max_steps - start_step):
@@ -936,6 +1400,9 @@ def stage1_block_exit_transfer(
             raise ValueError(f"stage1_block_exit_transfer requires seq_len T={T} > S+W={S + W}")
 
         opt.zero_grad(set_to_none=True)
+        next_global_step = start_step + steps + 1
+        want_sadl = sadl_diag_every > 0 and (next_global_step % sadl_diag_every == 0 or next_global_step == max_steps)
+        sadl_pair: tuple[torch.Tensor, torch.Tensor] | None = None
 
         # Collect exact teacher trajectory once under no_grad
         h_ins: list[torch.Tensor | None] = []
@@ -1146,6 +1613,11 @@ def stage1_block_exit_transfer(
 
                 layer_loss = (0.3 * loss_r + 0.5 * loss_g + 2.0 * loss_o) / n_adapted
 
+            if want_sadl:
+                sadl_pair = (
+                    o_merged.detach().transpose(1, 2).reshape(-1, H_q * D),
+                    o_full.detach().transpose(1, 2).reshape(-1, H_q * D),
+                )
             layer_loss.backward()
             step_loss += float(layer_loss.item())
             del scores_dense, scores_teacher, p_full, o_full, o_E, o_D, o_gdn, o_gdn_bh, o_merged, layer_loss
@@ -1168,9 +1640,15 @@ def stage1_block_exit_transfer(
         last_loss = step_loss
         steps += 1
         global_step = start_step + steps
+        sadl_msg = ""
+        if want_sadl and sadl_pair is not None:
+            diag = sadl_capacity_diagnostics(sadl_pair[0], sadl_pair[1])
+            sadl_history.append({"step": float(global_step), **diag})
+            sadl_msg = f" | sadl({_format_sadl_summary(diag)})"
+            del sadl_pair
         if log_every > 0 and (global_step % log_every == 0 or global_step == max_steps):
             print(
-                f"  [Stage 1] step {global_step}/{max_steps} | loss={step_loss:.4f} | {time.perf_counter() - t_start:.1f}s",
+                f"  [Stage 1] step {global_step}/{max_steps} | loss={step_loss:.4f}{sadl_msg} | {time.perf_counter() - t_start:.1f}s",
                 flush=True,
             )
         if on_step_end is not None:
@@ -1178,7 +1656,12 @@ def stage1_block_exit_transfer(
 
     student.zero_grad(set_to_none=True)
     return DistillStageMetrics(
-        "stage1_block_exit_transfer", steps, first_loss, last_loss, realized_kv_fraction=cfg.target_global_kv_budget
+        "stage1_block_exit_transfer",
+        steps,
+        first_loss,
+        last_loss,
+        realized_kv_fraction=cfg.target_global_kv_budget,
+        sadl_history=sadl_history,
     )
 
 
@@ -1187,19 +1670,33 @@ def stage3_block_exit_kl_recovery(
     batches: Iterable[torch.Tensor],
     *,
     teacher: nn.Module | None = None,
+    local_teacher: nn.Module | None = None,
     lr: float = 1.5e-3,
     max_steps: int = 60,
     grad_accum: int = 4,
+    teacher_tlce: bool = False,
+    tlce_threshold: float = 1.0,
+    tlce_max_weight: float = 5.0,
     amp_dtype: torch.dtype | None = None,
     start_step: int = 0,
     log_every: int = 0,
+    sadl_diag_every: int = 0,
     on_step_end: Callable[[int, float], None] | None = None,
 ) -> DistillStageMetrics:
     """Stage 3: Pure-KL end-to-end recovery of ONLY the GDN + merge-gate side-adapter (backbone 100% frozen).
 
-    Uses cosine LR decay, gradient accumulation, and pure teacher KL (`labels=None`) so the student
-    recovers the teacher's exact distribution without domain-shift forgetting on NIAH or general QA.
+    Uses cosine LR decay, exact effective-batch gradient accumulation, and pure teacher KL (`labels=None`)
+    so the student recovers the teacher's exact distribution without domain-shift forgetting.
+    When `teacher_tlce=True`, weights per-token KL by Teacher-TLCE (`arXiv:2611.32969`), comparing
+    full-context teacher logits against a matching local-window teacher (`student` `window_only` when
+    `teacher is None`, `teacher` `window_only` for a `BlockExitArkGDNForCausalLM` teacher, or explicit
+    `local_teacher`).
     """
+    if grad_accum < 1:
+        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
+    if sadl_diag_every < 0:
+        raise ValueError(f"sadl_diag_every must be >= 0, got {sadl_diag_every}")
+    _validate_tlce_teacher_pair(teacher, local_teacher, teacher_tlce, tlce_threshold, tlce_max_weight)
     if start_step >= max_steps:
         return DistillStageMetrics(
             "stage3_block_exit_kl_recovery",
@@ -1222,61 +1719,148 @@ def stage3_block_exit_kl_recovery(
     student.train()
     if teacher is not None:
         teacher.eval()
+    if local_teacher is not None:
+        local_teacher.eval()
 
     device = next(student.parameters()).device
     use_amp = amp_dtype is not None and device.type == "cuda"
     batch_iter = iter(batches)
+    norm_mod = student.final_hc_mixer if student.final_hc_mixer is not None else student.norm
 
     first_loss = 0.0
     last_loss = 0.0
     steps = 0
+    sadl_history: list[dict[str, float]] = []
     t_start = time.perf_counter()
 
     for step in range(start_step + 1, max_steps + 1):
+        step_batches: list[torch.Tensor] = []
+        for _ in range(grad_accum):
+            try:
+                step_batches.append(next(batch_iter))
+            except StopIteration:
+                break
+        if not step_batches:
+            break
+
         lr_now = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(max_steps, 1))))
         for pg in opt.param_groups:
             pg["lr"] = lr_now
         opt.zero_grad(set_to_none=True)
 
+        want_sadl = sadl_diag_every > 0 and (step % sadl_diag_every == 0 or step == max_steps)
+        sadl_captured: dict[str, torch.Tensor] = {}
+        capture_mode = [""]
+
+        def _capture_hook(_mod: nn.Module, _inp: tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+            mode = capture_mode[0]
+            if mode:
+                sadl_captured[mode] = out.detach()
+
+        total_unweighted_tokens = float(sum(b.numel() for b in step_batches))
+        tlce_window = _resolve_tlce_local_window(student, teacher, local_teacher)
+
+        # For multi-microbatch Teacher-TLCE, precompute and FP64-normalize weights across the full
+        # step before backward so extreme weights (up to 1e38+) never overflow FP32 (S4).
+        precomputed_tlce: list[torch.Tensor] | None = None
+        precomputed_tlce_denom: float | None = None
+        if teacher_tlce and len(step_batches) > 1:
+            raw_ws: list[torch.Tensor] = []
+            for raw_ids in step_batches:
+                inp_d = raw_ids.to(device)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    if teacher is not None:
+                        if isinstance(teacher, BlockExitArkGDNForCausalLM):
+                            t_l = teacher(inp_d, force_routing="all_kv").detach()
+                        else:
+                            t_l = _extract_model_logits(teacher(inp_d)).detach()
+                    else:
+                        t_l = student(inp_d, force_routing="all_kv").detach()
+                    loc_l = _forward_local_teacher_logits(local_teacher, teacher, student, inp_d)
+                    raw_ws.append(
+                        compute_teacher_tlce_weights(
+                            t_l,
+                            loc_l,
+                            inp_d,
+                            local_window=tlce_window,
+                            threshold=tlce_threshold,
+                            max_weight=tlce_max_weight,
+                        )
+                    )
+                    del t_l, loc_l
+            precomputed_tlce, precomputed_tlce_denom = _normalize_step_tlce_weights(raw_ws)
+            del raw_ws
+
         acc_kl = 0.0
-        micro_done = 0
-        for _ in range(grad_accum):
-            try:
-                input_ids = next(batch_iter).to(device)
-            except StopIteration:
-                break
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                if teacher is not None:
-                    t_logits = teacher(input_ids).logits.detach()
-                else:
-                    t_logits = student(input_ids, force_routing="all_kv").detach()
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                s_logits = student(input_ids, routing_policy="topk", force_routing="learned")
-                loss = chunked_logit_kl(s_logits, t_logits, labels=None, kl_weight=1.0) / grad_accum
-            loss.backward()
-            acc_kl += float(loss.item())
-            micro_done += 1
-            del t_logits, s_logits, loss
+        any_backward = False
+        hook_handle = norm_mod.register_forward_hook(_capture_hook) if want_sadl else None
+        try:
+            for micro_idx, raw_ids in enumerate(step_batches):
+                input_ids = raw_ids.to(device)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    if teacher is not None:
+                        if isinstance(teacher, BlockExitArkGDNForCausalLM):
+                            t_logits = teacher(input_ids, force_routing="all_kv").detach()
+                        else:
+                            t_logits = _extract_model_logits(teacher(input_ids)).detach()
+                    else:
+                        capture_mode[0] = "teacher" if (want_sadl and micro_idx == 0) else ""
+                        t_logits = student(input_ids, force_routing="all_kv").detach()
+                        capture_mode[0] = ""
+                    if teacher_tlce:
+                        if precomputed_tlce is not None:
+                            token_weights: torch.Tensor | None = precomputed_tlce[micro_idx].to(device)
+                        else:
+                            local_logits = _forward_local_teacher_logits(local_teacher, teacher, student, input_ids)
+                            token_weights = compute_teacher_tlce_weights(
+                                t_logits,
+                                local_logits,
+                                input_ids,
+                                local_window=tlce_window,
+                                threshold=tlce_threshold,
+                                max_weight=tlce_max_weight,
+                            )
+                            del local_logits
+                    else:
+                        token_weights = None
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    capture_mode[0] = "student" if (want_sadl and micro_idx == 0) else ""
+                    s_logits = student(input_ids, routing_policy="topk", force_routing="learned")
+                    capture_mode[0] = ""
+                    kl_den = precomputed_tlce_denom if teacher_tlce else total_unweighted_tokens
+                    loss = chunked_logit_kl(
+                        s_logits,
+                        t_logits,
+                        labels=None,
+                        kl_weight=1.0,
+                        token_weights=token_weights,
+                        kl_denom=kl_den,
+                    )
+                if loss.requires_grad:
+                    loss.backward()
+                    any_backward = True
+                acc_kl += float(loss.item())
+                del t_logits, s_logits, loss, token_weights
+        finally:
+            if hook_handle is not None:
+                hook_handle.remove()
 
-        if micro_done == 0:
-            break
-        if micro_done < grad_accum:
-            scale_fix = grad_accum / micro_done
-            for p in gdn_params:
-                if p.grad is not None:
-                    p.grad.mul_(scale_fix)
-            acc_kl *= scale_fix
-
-        torch.nn.utils.clip_grad_norm_(gdn_params, 1.0)
-        opt.step()
+        if any_backward and any(p.grad is not None for p in gdn_params):
+            torch.nn.utils.clip_grad_norm_(gdn_params, 1.0)
+            opt.step()
 
         if steps == 0:
             first_loss = acc_kl
         last_loss = acc_kl
         steps += 1
+        sadl_msg = ""
+        if want_sadl and "student" in sadl_captured:
+            diag = sadl_capacity_diagnostics(sadl_captured["student"], sadl_captured.get("teacher"))
+            sadl_history.append({"step": float(step), **diag})
+            sadl_msg = f" | sadl({_format_sadl_summary(diag)})"
         if log_every > 0 and (step % log_every == 0 or step == max_steps):
             print(
-                f"  [Stage 3] step {step}/{max_steps} | teacher_kl={acc_kl:.4f} | lr={lr_now:.2e} | {time.perf_counter() - t_start:.1f}s",
+                f"  [Stage 3] step {step}/{max_steps} | teacher_kl={acc_kl:.4f} | lr={lr_now:.2e}{sadl_msg} | {time.perf_counter() - t_start:.1f}s",
                 flush=True,
             )
         if on_step_end is not None:
@@ -1289,6 +1873,338 @@ def stage3_block_exit_kl_recovery(
         first_loss,
         last_loss,
         realized_kv_fraction=student.config.target_global_kv_budget,
+        sadl_history=sadl_history,
+    )
+
+
+def stage3b_kl_anchored_sft(
+    student: BlockExitArkGDNForCausalLM,
+    batches: Iterable[torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
+    *,
+    teacher: nn.Module | None = None,
+    local_teacher: nn.Module | None = None,
+    lr: float = 5e-4,
+    moe_router_lr: float | None = None,
+    max_steps: int = 60,
+    grad_accum: int = 4,
+    kl_weight: float = 1.0,
+    ce_weight: float = 1.0,
+    unfreeze_moe_routers: bool = False,
+    teacher_tlce: bool = False,
+    tlce_threshold: float = 1.0,
+    tlce_max_weight: float = 5.0,
+    verify_frozen_checksums: bool = True,
+    amp_dtype: torch.dtype | None = None,
+    start_step: int = 0,
+    log_every: int = 0,
+    sadl_diag_every: int = 0,
+    on_step_end: Callable[[int, float], None] | None = None,
+) -> DistillStageMetrics:
+    """Stage 3b: KL-anchored multi-domain SFT (`arXiv:2612.10105`) with optional BF16 MoE router co-adaptation.
+
+    Minimizes `ce_weight * L_CE(s_logits, labels) + kl_weight * KL(p_teacher || p_student)`
+    (with optional Teacher-TLCE KL weighting) normalized exactly across the effective accumulated batch
+    (S4). Accepts either raw `input_ids` tensors (causal next-token SFT on all tokens) or
+    `(input_ids, labels)` tuples (with `-100` prompt masking).
+
+    When `unfreeze_moe_routers=True`, unfreezes ONLY unquantized BF16/FP32 2D MoE router weights
+    (`find_bf16_moe_router_params`), excluding tied/shared frozen weights, quantized modules/params,
+    and FP16 weights. When `teacher is None`, snapshots original MoE router weights so teacher
+    (`all_kv`) and TLCE local (`window_only`) targets stay anchored to the immutable original model.
+    When `verify_frozen_checksums=True`, verifies bit-exact SHA-256 invariance of every frozen
+    backbone parameter and quantized expert buffer in a `finally:` guard.
+    """
+    if grad_accum < 1:
+        raise ValueError(f"grad_accum must be >= 1, got {grad_accum}")
+    if not math.isfinite(kl_weight) or kl_weight < 0.0:
+        raise ValueError(f"kl_weight must be finite and >= 0, got {kl_weight}")
+    if not math.isfinite(ce_weight) or ce_weight < 0.0:
+        raise ValueError(f"ce_weight must be finite and >= 0, got {ce_weight}")
+    if sadl_diag_every < 0:
+        raise ValueError(f"sadl_diag_every must be >= 0, got {sadl_diag_every}")
+    _validate_tlce_teacher_pair(teacher, local_teacher, teacher_tlce, tlce_threshold, tlce_max_weight)
+    if start_step >= max_steps:
+        return DistillStageMetrics(
+            "stage3b_kl_anchored_sft",
+            0,
+            0.0,
+            0.0,
+            realized_kv_fraction=student.config.target_global_kv_budget,
+        )
+
+    student.freeze_backbone()
+    gdn_params: list[nn.Parameter] = []
+    seen_train_ids: set[int] = set()
+    for name, p in student.named_parameters():
+        if p.requires_grad and any(k in name for k in ("router_proj", "router_stat_weights", "router_threshold")):
+            p.requires_grad_(False)
+        elif p.requires_grad and id(p) not in seen_train_ids:
+            seen_train_ids.add(id(p))
+            gdn_params.append(p)
+
+    moe_router_params: list[nn.Parameter] = []
+    orig_router_state: list[tuple[nn.Parameter, torch.Tensor]] = []
+    if unfreeze_moe_routers:
+        for _, p in find_bf16_moe_router_params(student):
+            if id(p) in seen_train_ids:
+                continue
+            p.requires_grad_(True)
+            seen_train_ids.add(id(p))
+            moe_router_params.append(p)
+            orig_router_state.append((p, p.detach().clone()))
+
+    all_train_params = gdn_params + moe_router_params
+    if not all_train_params:
+        raise ValueError("stage3b_kl_anchored_sft has no trainable parameters")
+
+    before_digests = _snapshot_frozen_digests(student) if verify_frozen_checksums else None
+
+    router_lr = lr if moe_router_lr is None else moe_router_lr
+    param_groups: list[dict[str, object]] = []
+    if gdn_params:
+        param_groups.append({"params": gdn_params, "lr": lr, "base_lr": lr})
+    if moe_router_params:
+        param_groups.append({"params": moe_router_params, "lr": router_lr, "base_lr": router_lr})
+    opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
+    student.train()
+    if teacher is not None:
+        teacher.eval()
+    if local_teacher is not None:
+        local_teacher.eval()
+
+    device = next(student.parameters()).device
+    use_amp = amp_dtype is not None and device.type == "cuda"
+    batch_iter = iter(batches)
+    norm_mod = student.final_hc_mixer if student.final_hc_mixer is not None else student.norm
+
+    first_loss = 0.0
+    last_loss = 0.0
+    steps = 0
+    opt_steps = 0
+    sadl_history: list[dict[str, float]] = []
+    t_start = time.perf_counter()
+
+    def _compute_teacher_and_local_logits(
+        inp: torch.Tensor, capture_teacher: bool, capture_mode_ref: list[str]
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            with _with_frozen_router_snapshot(orig_router_state):
+                if teacher is not None:
+                    if isinstance(teacher, BlockExitArkGDNForCausalLM):
+                        t_l = teacher(inp, force_routing="all_kv").detach()
+                    else:
+                        t_l = _extract_model_logits(teacher(inp)).detach()
+                else:
+                    capture_mode_ref[0] = "teacher" if capture_teacher else ""
+                    t_l = student(inp, force_routing="all_kv").detach()
+                    capture_mode_ref[0] = ""
+                if teacher_tlce and kl_weight > 0.0:
+                    loc_l: torch.Tensor | None = _forward_local_teacher_logits(local_teacher, teacher, student, inp)
+                else:
+                    loc_l = None
+        return t_l, loc_l
+
+    try:
+        for step in range(start_step + 1, max_steps + 1):
+            step_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for _ in range(grad_accum):
+                try:
+                    batch = next(batch_iter)
+                except StopIteration:
+                    break
+                if isinstance(batch, (tuple, list)):
+                    if len(batch) != 2:
+                        raise ValueError(f"expected (input_ids, labels) pair, got tuple of len {len(batch)}")
+                    inp_cpu, lbl_cpu = batch[0], batch[1]
+                else:
+                    inp_cpu = batch
+                    lbl_cpu = batch
+                if lbl_cpu.shape != inp_cpu.shape:
+                    raise ValueError(
+                        f"labels shape {tuple(lbl_cpu.shape)} != input_ids shape {tuple(inp_cpu.shape)}"
+                    )
+                step_pairs.append((inp_cpu, lbl_cpu))
+            if not step_pairs:
+                break
+
+            decay = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * step / max(max_steps, 1)))
+            for pg in opt.param_groups:
+                pg["lr"] = float(pg["base_lr"]) * decay
+            opt.zero_grad(set_to_none=True)
+
+            total_ce_tokens = sum(
+                int((lbl[:, 1:] != -100).sum().item()) if lbl.shape[1] > 1 else 0
+                for _, lbl in step_pairs
+            )
+            has_ce_signal = ce_weight > 0.0 and total_ce_tokens > 0
+            has_kl_signal = kl_weight > 0.0
+
+            # Skip all-masked CE-only optimizer steps so Adam momentum never mutates weights (S5).
+            if not has_ce_signal and not has_kl_signal:
+                if steps == 0:
+                    first_loss = 0.0
+                last_loss = 0.0
+                steps += 1
+                if on_step_end is not None:
+                    on_step_end(step, 0.0)
+                continue
+
+            # Precompute and FP64-normalize effective-batch TLCE weights across >1 microbatch
+            # (both KL+CE and KL-only) so extreme finite weights (1e38+) never overflow FP32 (S4).
+            tlce_window = _resolve_tlce_local_window(student, teacher, local_teacher)
+            precomputed_tlce: list[torch.Tensor] | None = None
+            total_kl_weight_f64: float | None = float(sum(inp.numel() for inp, _ in step_pairs))
+            if has_kl_signal and teacher_tlce and len(step_pairs) > 1:
+                raw_ws: list[torch.Tensor] = []
+                dummy_mode = [""]
+                for inp_cpu, _ in step_pairs:
+                    inp_d = inp_cpu.to(device)
+                    t_l, loc_l = _compute_teacher_and_local_logits(inp_d, False, dummy_mode)
+                    assert loc_l is not None
+                    raw_ws.append(
+                        compute_teacher_tlce_weights(
+                            t_l,
+                            loc_l,
+                            inp_d,
+                            local_window=tlce_window,
+                            threshold=tlce_threshold,
+                            max_weight=tlce_max_weight,
+                        )
+                    )
+                    del t_l, loc_l
+                precomputed_tlce, total_kl_weight_f64 = _normalize_step_tlce_weights(raw_ws)
+                del raw_ws
+
+            want_sadl = sadl_diag_every > 0 and (step % sadl_diag_every == 0 or step == max_steps)
+            sadl_captured: dict[str, torch.Tensor] = {}
+            capture_mode = [""]
+
+            def _capture_hook(_mod: nn.Module, _inp: tuple[torch.Tensor, ...], out: torch.Tensor) -> None:
+                mode = capture_mode[0]
+                if mode:
+                    sadl_captured[mode] = out.detach()
+
+            acc_loss = 0.0
+            any_backward = False
+            hook_handle = norm_mod.register_forward_hook(_capture_hook) if want_sadl else None
+            try:
+                for micro_idx, (inp_cpu, lbl_cpu) in enumerate(step_pairs):
+                    input_ids = inp_cpu.to(device)
+                    labels = lbl_cpu.to(device)
+                    micro_ce_tokens = int((labels[:, 1:] != -100).sum().item()) if labels.shape[1] > 1 else 0
+                    micro_has_signal = has_kl_signal or (has_ce_signal and micro_ce_tokens > 0)
+
+                    t_logits: torch.Tensor | None = None
+                    token_weights: torch.Tensor | None = None
+                    if has_kl_signal or (want_sadl and micro_idx == 0 and teacher is None):
+                        need_loc = has_kl_signal and teacher_tlce and precomputed_tlce is None
+                        with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                            with _with_frozen_router_snapshot(orig_router_state):
+                                if teacher is not None:
+                                    if isinstance(teacher, BlockExitArkGDNForCausalLM):
+                                        t_logits = teacher(input_ids, force_routing="all_kv").detach()
+                                    else:
+                                        t_logits = _extract_model_logits(teacher(input_ids)).detach()
+                                else:
+                                    capture_mode[0] = "teacher" if (want_sadl and micro_idx == 0) else ""
+                                    t_logits = student(input_ids, force_routing="all_kv").detach()
+                                    capture_mode[0] = ""
+                                if need_loc:
+                                    local_logits = _forward_local_teacher_logits(
+                                        local_teacher, teacher, student, input_ids
+                                    )
+                                    token_weights = compute_teacher_tlce_weights(
+                                        t_logits,
+                                        local_logits,
+                                        input_ids,
+                                        local_window=tlce_window,
+                                        threshold=tlce_threshold,
+                                        max_weight=tlce_max_weight,
+                                    )
+                                    del local_logits
+                    if precomputed_tlce is not None:
+                        token_weights = precomputed_tlce[micro_idx].to(device)
+
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        capture_mode[0] = "student" if (want_sadl and micro_idx == 0) else ""
+                        s_logits = student(input_ids, routing_policy="topk", force_routing="learned")
+                        capture_mode[0] = ""
+                        t_ref = t_logits if t_logits is not None else s_logits.detach()
+                        kl_den = (
+                            None
+                            if (has_kl_signal and teacher_tlce and len(step_pairs) == 1)
+                            else (total_kl_weight_f64 if has_kl_signal else None)
+                        )
+                        ce_den = float(total_ce_tokens) if has_ce_signal else None
+                        loss = chunked_logit_kl(
+                            s_logits,
+                            t_ref,
+                            labels=(labels if has_ce_signal else None),
+                            kl_weight=(kl_weight if has_kl_signal else 0.0),
+                            ce_weight=(ce_weight if has_ce_signal else 0.0),
+                            token_weights=token_weights,
+                            kl_denom=kl_den,
+                            ce_denom=ce_den,
+                        )
+                    # Skip backward on individually unsupervised CE-only microbatches so zero grads
+                    # do not activate Adam momentum when combined with a short bypass microbatch (S5).
+                    if micro_has_signal and loss.requires_grad:
+                        loss.backward()
+                        any_backward = True
+                    acc_loss += float(loss.item())
+                    del t_logits, s_logits, loss, token_weights
+            finally:
+                if hook_handle is not None:
+                    hook_handle.remove()
+
+            if any_backward and any(p.grad is not None for p in all_train_params):
+                torch.nn.utils.clip_grad_norm_(all_train_params, 1.0)
+                opt.step()
+                opt_steps += 1
+                if moe_router_params:
+                    # Mark immediately after optimizer step so mid-training on_step_end exports include routers (S8).
+                    student._has_coadapted_moe_routers = True  # type: ignore[attr-defined]
+
+            if steps == 0:
+                first_loss = acc_loss
+            last_loss = acc_loss
+            steps += 1
+            sadl_msg = ""
+            if want_sadl and "student" in sadl_captured:
+                diag = sadl_capacity_diagnostics(sadl_captured["student"], sadl_captured.get("teacher"))
+                sadl_history.append({"step": float(step), **diag})
+                sadl_msg = f" | sadl({_format_sadl_summary(diag)})"
+            if log_every > 0 and (step % log_every == 0 or step == max_steps):
+                print(
+                    f"  [Stage 3b] step {step}/{max_steps} | loss={acc_loss:.4f} | lr={lr * decay:.2e}{sadl_msg} | {time.perf_counter() - t_start:.1f}s",
+                    flush=True,
+                )
+            if on_step_end is not None:
+                on_step_end(step, acc_loss)
+    finally:
+        student.zero_grad(set_to_none=True)
+        if before_digests is not None:
+            after_digests = _snapshot_frozen_digests(student)
+            changed = [
+                k
+                for k, old_h in before_digests.items()
+                if after_digests.get(k) != old_h
+            ]
+            if changed:
+                raise RuntimeError(
+                    f"Frozen backbone/expert parameter(s) mutated during stage3b_kl_anchored_sft: {changed[:8]}"
+                )
+
+    if moe_router_params and opt_steps > 0:
+        student._has_coadapted_moe_routers = True  # type: ignore[attr-defined]
+
+    return DistillStageMetrics(
+        "stage3b_kl_anchored_sft",
+        steps,
+        first_loss,
+        last_loss,
+        realized_kv_fraction=student.config.target_global_kv_budget,
+        sadl_history=sadl_history,
     )
 
 
@@ -1421,8 +2337,15 @@ def export_side_adapter(
     peft_lora: str | None = None,
     peft_lora_sha256: str | None = None,
     peft_lora_revision: str | None = None,
+    include_moe_routers: bool | None = None,
 ) -> Path:
-    """Export ONLY the lightweight (~2%) Block-Exit Ark-GDN side-adapter weights for M3TiS / HF reuse."""
+    """Export the lightweight (~2%) Block-Exit Ark-GDN side-adapter weights for M3TiS / HF reuse.
+
+    When `include_moe_routers` is `True` (or `None` after Stage 3b co-adapted MoE routers), also
+    persists co-adapted MoE router weights in a dedicated `moe_routers.safetensors` sidecar file
+    so `ark_gdn_adapter.safetensors` remains backward-compatible and `load_side_adapter` restores
+    exact bit-level parity (S8).
+    """
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -1446,9 +2369,21 @@ def export_side_adapter(
         meta["peft_lora_sha256"] = peft_lora_sha256
     if peft_lora_revision is not None:
         meta["peft_lora_revision"] = peft_lora_revision
-    cfg_tmp = out_path / "adapter_config.json.tmp"
-    cfg_tmp.write_text(json.dumps(meta, indent=2) + "\n")
-    os.replace(cfg_tmp, out_path / "adapter_config.json")
+
+    save_routers = (
+        bool(getattr(model, "_has_coadapted_moe_routers", False))
+        if include_moe_routers is None
+        else bool(include_moe_routers)
+    )
+    router_state: dict[str, torch.Tensor] = {}
+    if save_routers:
+        router_state = {
+            name: p.detach().cpu().contiguous()
+            for name, p in find_bf16_moe_router_params(model)
+        }
+        if router_state:
+            meta["has_moe_routers"] = True
+            meta["moe_router_keys"] = sorted(router_state.keys())
 
     fp32_keep = (
         "A_log",
@@ -1471,17 +2406,50 @@ def export_side_adapter(
         w_tmp = out_path / "ark_gdn_adapter.safetensors.tmp"
         save_file(state, str(w_tmp))
         os.replace(w_tmp, out_path / "ark_gdn_adapter.safetensors")
+        if router_state:
+            r_tmp = out_path / "moe_routers.safetensors.tmp"
+            save_file(router_state, str(r_tmp))
+            os.replace(r_tmp, out_path / "moe_routers.safetensors")
+            stale_pt = out_path / "moe_routers.pt"
+            if stale_pt.exists():
+                stale_pt.unlink()
+        else:
+            for stale in (out_path / "moe_routers.safetensors", out_path / "moe_routers.pt"):
+                if stale.exists():
+                    stale.unlink()
     except ImportError:
         w_tmp = out_path / "ark_gdn_adapter.pt.tmp"
         torch.save(state, w_tmp)
         os.replace(w_tmp, out_path / "ark_gdn_adapter.pt")
+        if router_state:
+            r_tmp = out_path / "moe_routers.pt.tmp"
+            torch.save(router_state, r_tmp)
+            os.replace(r_tmp, out_path / "moe_routers.pt")
+            stale_st = out_path / "moe_routers.safetensors"
+            if stale_st.exists():
+                stale_st.unlink()
+        else:
+            for stale in (out_path / "moe_routers.safetensors", out_path / "moe_routers.pt"):
+                if stale.exists():
+                    stale.unlink()
+
+    cfg_tmp = out_path / "adapter_config.json.tmp"
+    cfg_tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    os.replace(cfg_tmp, out_path / "adapter_config.json")
     return out_path
 
 
-def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path) -> None:
-    """Load an exported Block-Exit Ark-GDN side-adapter onto a converted frozen backbone."""
+def load_side_adapter(
+    model: BlockExitArkGDNForCausalLM,
+    adapter_dir: str | Path,
+    *,
+    load_moe_routers: bool = True,
+) -> None:
+    """Load an exported Block-Exit Ark-GDN side-adapter (and optional co-adapted MoE routers) onto a backbone."""
     ad_path = Path(adapter_dir)
     cfg_file = ad_path / "adapter_config.json"
+    meta: dict[str, object] = {}
+    pending_router_cfg: tuple[str, float, float] | None = None
     if not cfg_file.exists():
         if model.config.hc_count != 1:
             raise ValueError(
@@ -1491,7 +2459,7 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
     else:
         meta = json.loads(cfg_file.read_text())
         for key in ("sink_tokens", "local_window", "block_span"):
-            if key in meta and int(meta[key]) != int(getattr(model.config, key)):
+            if key in meta and int(meta[key]) != int(getattr(model.config, key)):  # type: ignore[arg-type]
                 raise ValueError(
                     f"Side-adapter {key}={meta[key]} does not match model.config.{key}={getattr(model.config, key)}"
                 )
@@ -1501,15 +2469,19 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
                 raise ValueError(
                     f"Side-adapter {key}={val!r} does not match model.config.{key}={getattr(model.config, key)!r}"
                 )
-        # Preserve exact backward compatibility with legacy v1 exports that omitted V3 router fields.
+        # Defer routing config mutation until ALL weight & router sidecar files validate cleanly (S8).
         if "router_sem_mode" in meta:
-            model.config.router_sem_mode = str(meta["router_sem_mode"])
-            model.config.router_sem_scale = float(meta.get("router_sem_scale", 0.6))
-            model.config.router_hnov_scale = float(meta.get("router_hnov_scale", 0.0))
+            pending_router_cfg = (
+                str(meta["router_sem_mode"]),
+                float(meta.get("router_sem_scale", 0.6)),  # type: ignore[arg-type]
+                float(meta.get("router_hnov_scale", 0.0)),  # type: ignore[arg-type]
+            )
         else:
-            model.config.router_sem_mode = "tanh"
-            model.config.router_sem_scale = float(meta.get("router_sem_scale", 0.4))
-            model.config.router_hnov_scale = 0.0
+            pending_router_cfg = (
+                "tanh",
+                float(meta.get("router_sem_scale", 0.4)),  # type: ignore[arg-type]
+                0.0,
+            )
     st_file = ad_path / "ark_gdn_adapter.safetensors"
     pt_file = ad_path / "ark_gdn_adapter.pt"
     device = next(model.parameters()).device
@@ -1532,11 +2504,60 @@ def load_side_adapter(model: BlockExitArkGDNForCausalLM, adapter_dir: str | Path
             f"{len(extra)} unexpected (first 5: {extra[:5]})"
         )
 
+    # Validate every main adapter tensor shape BEFORE mutating config or any weights (S8).
+    named_params = dict(model.named_parameters())
+    for k, v in sd.items():
+        if k not in named_params:
+            raise ValueError(f"Side-adapter key {k!r} not found in model parameters")
+        if tuple(v.shape) != tuple(named_params[k].shape):
+            raise ValueError(
+                f"Side-adapter key {k!r} shape {tuple(v.shape)} != target {tuple(named_params[k].shape)}"
+            )
+
+    # Validate optional co-adapted MoE router sidecar BEFORE mutating model weights.
+    r_sd: dict[str, torch.Tensor] | None = None
+    router_map: dict[str, nn.Parameter] = {}
+    if load_moe_routers:
+        r_st = ad_path / "moe_routers.safetensors"
+        r_pt = ad_path / "moe_routers.pt"
+        has_meta_routers = bool(meta.get("has_moe_routers", False))
+        if r_st.exists():
+            from safetensors.torch import load_file
+
+            r_sd = load_file(str(r_st), device=str(device))
+        elif r_pt.exists():
+            r_sd = torch.load(r_pt, map_location=device, weights_only=True)
+        elif has_meta_routers:
+            raise FileNotFoundError(
+                f"Side-adapter {ad_path} declares has_moe_routers=True but moe_routers.safetensors/.pt is missing"
+            )
+        if r_sd is not None:
+            router_map = dict(find_bf16_moe_router_params(model))
+            meta_keys = meta.get("moe_router_keys")
+            if isinstance(meta_keys, list) and sorted(r_sd.keys()) != sorted(str(k) for k in meta_keys):
+                raise ValueError(
+                    f"MoE router sidecar keys {sorted(r_sd.keys())} do not match adapter_config.json moe_router_keys"
+                )
+            for k, v in r_sd.items():
+                if k not in router_map:
+                    raise ValueError(f"MoE router key {k!r} not found among unquantized MoE routers on target model")
+                if tuple(v.shape) != tuple(router_map[k].shape):
+                    raise ValueError(
+                        f"MoE router key {k!r} shape {tuple(v.shape)} != target {tuple(router_map[k].shape)}"
+                    )
+
     with torch.no_grad():
-        named_params = dict(model.named_parameters())
+        if pending_router_cfg is not None:
+            model.config.router_sem_mode, model.config.router_sem_scale, model.config.router_hnov_scale = (
+                pending_router_cfg
+            )
         for k, v in sd.items():
-            if k in named_params:
-                named_params[k].copy_(v.to(device=named_params[k].device, dtype=named_params[k].dtype))
+            named_params[k].copy_(v.to(device=named_params[k].device, dtype=named_params[k].dtype))
+        if r_sd is not None:
+            for k, v in r_sd.items():
+                p = router_map[k]
+                p.copy_(v.to(device=p.device, dtype=p.dtype))
+            model._has_coadapted_moe_routers = True  # type: ignore[attr-defined]
 
 
 def _pack_int4_3d(w: torch.Tensor, group_size: int = 32) -> tuple[torch.Tensor, torch.Tensor]:

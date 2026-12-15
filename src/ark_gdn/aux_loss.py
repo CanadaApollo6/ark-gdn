@@ -173,3 +173,158 @@ def pooled_budget_loss(
     loss = shortfall.pow(2).mean()
     realized = float(hard_lin.mean().item())
     return loss, realized
+
+
+@torch.no_grad()
+def sadl_capacity_diagnostics(
+    h: torch.Tensor,
+    z: torch.Tensor | None = None,
+    *,
+    snr: float = 10.0,
+    ridge: float = 1e-3,
+    eps: float = 1e-6,
+    dc_warn_threshold: float = 0.05,
+    rank_warn_threshold: float = 0.10,
+) -> dict[str, float]:
+    """SADL (`arXiv:2611.21596`) finite-SNR spectral capacity & collapse diagnostics.
+
+    Measures scale-invariant representation health in FP64 without touching gradients:
+      - `centered_energy_fraction`: `tr(Cov(H)) / tr(E[H H^T])` in `[0, 1]`. Drops near 0
+        when representations suffer DC-offset collapse (often masked by RMSNorm/LayerNorm).
+      - `k_exc`: `logdet(I + (snr / E[||h||^2 / D]) * Cov(H)) / (D * log(1 + snr))` in `[0, 1]`.
+        Equals `1.0` for isotropic zero-mean representations and drops near `0.0` under either
+        rank collapse or DC-offset collapse.
+      - `k_tr` (when target `z` is provided, treated as stop-gradient `sg(Z)`): finite-SNR
+        regularized CCA channel capacity `logdet(I + snr * C^T C) / (min(Dh, Dz) * log(1 + snr))`
+        in `[0, 1]`, where `C = L_H^{-1} Cov(H, Z) L_Z^{-T}` via Cholesky + triangular solves.
+    """
+    if not math.isfinite(snr) or snr <= 0.0:
+        raise ValueError(f"snr must be finite and > 0, got {snr}")
+    if not math.isfinite(ridge) or ridge <= 0.0:
+        raise ValueError(f"ridge must be finite and > 0, got {ridge}")
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps}")
+    if h.ndim < 2 or h.numel() == 0:
+        raise ValueError(f"h must be a non-empty tensor with ndim >= 2, got shape {tuple(h.shape)}")
+
+    h_mat = h.detach().reshape(-1, h.shape[-1]).to(dtype=torch.float64)
+    if not torch.isfinite(h_mat).all():
+        raise ValueError("sadl_capacity_diagnostics received non-finite values in h")
+
+    n_samples, d_h = h_mat.shape
+    device = h_mat.device
+    log_denom_1 = math.log1p(snr)
+
+    # Normalize by max absolute entry FIRST (before any sum/mean/matmul so inputs up to 1e308
+    # never overflow), then subtract row 0 before removing the residual mean so every constant
+    # column cancels to exact bitwise 0.0 regardless of FP64 mean rounding (S7).
+    h_scale = float(h_mat.abs().max().item())
+    h_cen_norm: torch.Tensor | None = None
+    cov_h_norm: torch.Tensor | None = None
+    e_cen_norm = 0.0
+
+    if h_scale == 0.0:
+        total_energy = 0.0
+        centered_energy = 0.0
+        centered_energy_fraction = 0.0
+        k_exc = 0.0
+    else:
+        h_unit = h_mat / h_scale
+        e_tot_u = float((h_unit * h_unit).mean().item())
+        total_energy = e_tot_u * h_scale * h_scale
+
+        h_shifted = h_unit - h_unit[:1]
+        h_cen_u = h_shifted - h_shifted.mean(dim=0, keepdim=True)
+        hc_scale = float(h_cen_u.abs().max().item())
+        if hc_scale == 0.0:
+            centered_energy = 0.0
+            centered_energy_fraction = 0.0
+            k_exc = 0.0
+        else:
+            h_cen_norm = h_cen_u / hc_scale
+            cov_h_norm = (h_cen_norm.T @ h_cen_norm) / float(n_samples)
+            cov_h_norm = 0.5 * (cov_h_norm + cov_h_norm.T)
+            e_cen_norm = float(cov_h_norm.diagonal().mean().clamp_min(0.0).item())
+            centered_energy = e_cen_norm * (hc_scale * h_scale) * (hc_scale * h_scale)
+
+            e_cen_u = e_cen_norm * (hc_scale * hc_scale)
+            if e_tot_u <= 0.0 or e_cen_norm <= 0.0:
+                centered_energy_fraction = 0.0
+                k_exc = 0.0
+            else:
+                centered_energy_fraction = min(max(e_cen_u / e_tot_u, 0.0), 1.0)
+                eye_h = torch.eye(d_h, device=device, dtype=torch.float64)
+                m_exc = eye_h + ((snr / e_tot_u) * (hc_scale * hc_scale)) * cov_h_norm
+                sign, logabsdet = torch.linalg.slogdet(m_exc)
+                if float(sign.item()) <= 0.0 or not math.isfinite(float(logabsdet.item())):
+                    k_exc = 0.0
+                else:
+                    k_exc = min(max(float(logabsdet.item()) / (d_h * log_denom_1), 0.0), 1.0)
+
+    out: dict[str, float] = {
+        "k_exc": k_exc,
+        "centered_energy_fraction": centered_energy_fraction,
+        "total_energy": total_energy,
+        "centered_energy": centered_energy,
+        "dc_collapse_warning": 1.0 if centered_energy_fraction < dc_warn_threshold else 0.0,
+        "rank_collapse_warning": 1.0 if k_exc < rank_warn_threshold else 0.0,
+    }
+
+    if z is not None:
+        if z.ndim < 2 or z.numel() == 0:
+            raise ValueError(f"z must be a non-empty tensor with ndim >= 2, got shape {tuple(z.shape)}")
+        z_mat = z.detach().reshape(-1, z.shape[-1]).to(device=device, dtype=torch.float64)
+        if z_mat.shape[0] != n_samples:
+            raise ValueError(
+                f"z sample count ({z_mat.shape[0]}) must match h sample count ({n_samples})"
+            )
+        if not torch.isfinite(z_mat).all():
+            raise ValueError("sadl_capacity_diagnostics received non-finite values in z")
+
+        d_z = z_mat.shape[1]
+        d_min = min(d_h, d_z)
+        z_scale = float(z_mat.abs().max().item())
+
+        if h_cen_norm is None or cov_h_norm is None or e_cen_norm <= 0.0 or z_scale == 0.0:
+            k_tr = 0.0
+        else:
+            z_unit = z_mat / z_scale
+            z_shifted = z_unit - z_unit[:1]
+            z_cen_u = z_shifted - z_shifted.mean(dim=0, keepdim=True)
+            zc_scale = float(z_cen_u.abs().max().item())
+            if zc_scale == 0.0:
+                k_tr = 0.0
+            else:
+                z_cen_norm = z_cen_u / zc_scale
+                cov_z_norm = (z_cen_norm.T @ z_cen_norm) / float(n_samples)
+                cov_z_norm = 0.5 * (cov_z_norm + cov_z_norm.T)
+                e_cen_z_norm = float(cov_z_norm.diagonal().mean().clamp_min(0.0).item())
+                if e_cen_z_norm <= 0.0:
+                    k_tr = 0.0
+                else:
+                    # Rescale both centered normalized covariances to unit RMS energy so ridge * I
+                    # is invariant to both overall scale and DC-to-variance ratio (S7).
+                    cov_h_n = cov_h_norm / e_cen_norm
+                    cov_z_n = cov_z_norm / e_cen_z_norm
+                    cov_hz_n = ((h_cen_norm.T @ z_cen_norm) / float(n_samples)) / math.sqrt(e_cen_norm * e_cen_z_norm)
+
+                    eye_h = torch.eye(d_h, device=device, dtype=torch.float64)
+                    eye_z = torch.eye(d_z, device=device, dtype=torch.float64)
+                    reg_h = cov_h_n + ridge * eye_h
+                    reg_z = cov_z_n + ridge * eye_z
+                    chol_h = torch.linalg.cholesky(reg_h)
+                    chol_z = torch.linalg.cholesky(reg_z)
+                    # Whitened cross-covariance C = L_h^{-1} Cov(H, Z) L_z^{-T}
+                    tmp = torch.linalg.solve_triangular(chol_h, cov_hz_n, upper=False)
+                    c_mat = torch.linalg.solve_triangular(chol_z, tmp.T, upper=False).T
+                    gram = (c_mat.T @ c_mat) if d_z <= d_h else (c_mat @ c_mat.T)
+                    gram = 0.5 * (gram + gram.T)
+                    eye_m = torch.eye(d_min, device=device, dtype=torch.float64)
+                    sign_tr, logabsdet_tr = torch.linalg.slogdet(eye_m + snr * gram)
+                    if float(sign_tr.item()) <= 0.0 or not math.isfinite(float(logabsdet_tr.item())):
+                        k_tr = 0.0
+                    else:
+                        k_tr = min(max(float(logabsdet_tr.item()) / (d_min * log_denom_1), 0.0), 1.0)
+        out["k_tr"] = k_tr
+
+    return out
