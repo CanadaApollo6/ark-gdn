@@ -43,7 +43,12 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from ark_gdn.cache import PagedLayerKV
-from ark_gdn.gdn_branch import gdn_decode_step, gdn_prefill
+from ark_gdn.gdn_branch import (
+    gdn_decode_step,
+    gdn_prefill,
+    integral_gdn_decode_step,
+    integral_gdn_prefill,
+)
 from ark_gdn.layer import RMSNorm, RotaryEmbedding, SwiGLUMLP, apply_rope
 from ark_gdn.packed_attn import pack_retained_kv, packed_causal_attention
 
@@ -331,6 +336,9 @@ class BlockExitConfig:
     attn_output_gate: bool = False
     layer_types: list[str] | None = None  # e.g. ["linear_attention", ..., "full_attention"]
     hc_count: int = 1  # > 1 for multi-stream Hyper-Connections (e.g. Qwen4Exp hc_count=4)
+    keep_reader_layers: tuple[int, ...] = ()  # Uncompressed full-softmax Reader layers (`arXiv:2611.32063`)
+    use_integral_state: bool = False  # Opt-in Integral DeltaNet slow EMA state `X_t` (`arXiv:2611.32063`)
+    integral_layers: tuple[int, ...] = ()  # Subset of adapted layers using integral state (empty => all adapted)
 
     def __post_init__(self) -> None:
         if self.hc_count < 1:
@@ -371,6 +379,84 @@ class BlockExitConfig:
         if self.router_hnov_scale < 0.0:
             raise ValueError(f"router_hnov_scale must be >= 0, got {self.router_hnov_scale}")
 
+        def _normalize_layer_indices(raw: object, field_name: str) -> tuple[int, ...]:
+            if isinstance(raw, (str, bytes)) or not hasattr(raw, "__iter__"):
+                raise ValueError(f"{field_name} must be an iterable of integer layer indices, got {raw!r}")
+            vals: list[int] = []
+            for item in raw:  # type: ignore[union-attr]
+                if isinstance(item, bool) or not isinstance(item, int):
+                    raise ValueError(f"{field_name} entries must be integers, got {item!r}")
+                if item < 0 or item >= self.num_hidden_layers:
+                    raise ValueError(
+                        f"{field_name} index {item} out of range [0, {self.num_hidden_layers})"
+                    )
+                vals.append(item)
+            return tuple(sorted(set(vals)))
+
+        self.keep_reader_layers = _normalize_layer_indices(self.keep_reader_layers, "keep_reader_layers")
+        self.integral_layers = _normalize_layer_indices(self.integral_layers, "integral_layers")
+        if not isinstance(self.use_integral_state, bool):
+            raise ValueError(f"use_integral_state must be a bool, got {self.use_integral_state!r}")
+        if self.layer_types is not None:
+            for idx, lt in enumerate(self.layer_types):
+                sw = self.layer_sliding_windows[idx] if self.layer_sliding_windows is not None else None
+                if lt == "sliding_attention" and sw is None:
+                    raise ValueError(
+                        f"layer_types[{idx}]='sliding_attention' requires a non-None layer_sliding_windows[{idx}]"
+                    )
+                if lt != "sliding_attention" and sw is not None:
+                    raise ValueError(
+                        f"layer_sliding_windows[{idx}]={sw} is only valid when layer_types[{idx}]='sliding_attention', got {lt!r}"
+                    )
+
+        for idx in self.keep_reader_layers:
+            if self.layer_types is not None and self.layer_types[idx] != "full_attention":
+                raise ValueError(
+                    f"keep_reader_layers[{idx}] must target a full_attention layer, got {self.layer_types[idx]!r}"
+                )
+            if self.layer_sliding_windows is not None and self.layer_sliding_windows[idx] is not None:
+                raise ValueError(
+                    f"keep_reader_layers[{idx}] cannot target a sliding_window layer"
+                )
+
+        if not self.use_integral_state and self.integral_layers:
+            raise ValueError("integral_layers must be empty when use_integral_state=False")
+        reader_set = set(self.keep_reader_layers)
+        n_adapted = 0
+        for idx in range(self.num_hidden_layers):
+            if idx in reader_set:
+                continue
+            if self.layer_types is not None and self.layer_types[idx] != "full_attention":
+                continue
+            if self.layer_sliding_windows is not None and self.layer_sliding_windows[idx] is not None:
+                continue
+            n_adapted += 1
+        if n_adapted == 0:
+            raise ValueError(
+                "keep_reader_layers leaves zero adapted full_attention layers; "
+                "use force_routing='all_kv' instead of keeping every full-attention layer"
+            )
+        for idx in self.integral_layers:
+            if idx in reader_set:
+                raise ValueError(f"integral_layers[{idx}] overlaps keep_reader_layers")
+            if self.layer_types is not None and self.layer_types[idx] != "full_attention":
+                raise ValueError(
+                    f"integral_layers[{idx}] must target an adapted full_attention layer, got {self.layer_types[idx]!r}"
+                )
+            if self.layer_sliding_windows is not None and self.layer_sliding_windows[idx] is not None:
+                raise ValueError(f"integral_layers[{idx}] cannot target a sliding_window layer")
+
+    def layer_uses_integral_state(self, layer_idx: int) -> bool:
+        if not self.use_integral_state:
+            return False
+        if layer_idx in self.keep_reader_layers:
+            return False
+        if self.layer_types is not None and self.layer_types[layer_idx] != "full_attention":
+            return False
+        if self.layer_sliding_windows is not None and self.layer_sliding_windows[layer_idx] is not None:
+            return False
+        return (not self.integral_layers) or (layer_idx in self.integral_layers)
+
     @property
     def effective_rotary_dim(self) -> int:
         return self.head_dim if self.rotary_dim is None else self.rotary_dim
@@ -388,7 +474,10 @@ class BlockExitConfig:
         return min(4, max(1, self.win_obs_window - 1))
 
     def to_dict(self) -> dict:
-        return dict(self.__dict__)
+        d = dict(self.__dict__)
+        d["keep_reader_layers"] = list(self.keep_reader_layers)
+        d["integral_layers"] = list(self.integral_layers)
+        return d
 
 
 class BlockExitLayerCache:
@@ -404,6 +493,8 @@ class BlockExitLayerCache:
         initial_blocks: int = 8,
         sliding_window: int | None = None,
         is_native_recurrent: bool = False,
+        is_kept_reader: bool = False,
+        use_integral_state: bool = False,
     ) -> None:
         B = batch_size
         H_kv = config.num_kv_heads
@@ -417,6 +508,9 @@ class BlockExitLayerCache:
         self.device = device
         self.sliding_window = sliding_window
         self.is_native_recurrent = bool(is_native_recurrent)
+        self.is_kept_reader = bool(is_kept_reader)
+        self.use_integral_state = bool(use_integral_state)
+        self.integral_state: torch.Tensor | None = None
 
         if self.is_native_recurrent:
             self.sliding_window = None
@@ -430,6 +524,14 @@ class BlockExitLayerCache:
             self.ring_v = torch.zeros((B, H_kv, sliding_window, D), device=device, dtype=dtype)
             self.ring_count = 0
             self.global_kv = None
+            self.gdn_state = None
+            return
+
+        if self.is_kept_reader:
+            # Uncompressed full-softmax Reader layer (`arXiv:2611.32063`): paged full KV only, no GDN/router state
+            self.global_kv = PagedLayerKV(
+                B, H_kv, D, block_size=config.kv_block_size, dtype=dtype, device=device, initial_blocks=initial_blocks
+            )
             self.gdn_state = None
             return
 
@@ -456,8 +558,10 @@ class BlockExitLayerCache:
             B, H_kv, D, block_size=config.kv_block_size, dtype=dtype, device=device, initial_blocks=initial_blocks
         )
 
-        # 4. Shared-state GDN matrix [B, H_kv, D, D] + decayed effective evicted count d_eff [B, H_kv]
+        # 4. Shared-state GDN matrix [B, H_kv, D, D] + optional Integral EMA state + decayed count d_eff
         self.gdn_state = torch.zeros((B, H_kv, D, D), device=device, dtype=torch.float32)
+        if self.use_integral_state:
+            self.integral_state = torch.zeros((B, H_kv, D, D), device=device, dtype=torch.float32)
         self.d_eff = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
 
         # 5. O(D) streaming causal router statistics (over non-sink tokens j >= S)
@@ -496,11 +600,16 @@ class BlockExitLayerCache:
         B, H_kv, D = self.batch_size, self.config.num_kv_heads, self.config.head_dim
         if self.sliding_window is not None:
             return 2 * B * H_kv * self.sliding_window * D * elem
+        if self.is_kept_reader:
+            assert self.global_kv is not None
+            return self.global_kv.allocated_bytes()
         S, W = self.config.sink_tokens, self.config.local_window
         sink_bytes = 2 * B * H_kv * S * D * elem
         ring_bytes = (4 * B * H_kv * W * D * elem) + (B * H_kv * W * (4 + elem + 4 + 4))
         assert self.gdn_state is not None and self.global_kv is not None
         gdn_bytes = self.gdn_state.numel() * self.gdn_state.element_size()
+        if self.integral_state is not None:
+            gdn_bytes += self.integral_state.numel() * self.integral_state.element_size()
         stats_bytes = self.k_sum.numel() * 4 + 11 * B * H_kv * 4
         if self.h_sum is not None:
             stats_bytes += self.h_sum.numel() * 4 + 2 * B * 4
@@ -592,6 +701,8 @@ class BlockExitArkCache:
                 initial_blocks=initial_blocks,
                 sliding_window=(sws[i] if sws is not None else None),
                 is_native_recurrent=(ltypes is not None and ltypes[i] == "linear_attention"),
+                is_kept_reader=(i in config.keep_reader_layers),
+                use_integral_state=config.layer_uses_integral_state(i),
             )
             for i in range(config.num_hidden_layers)
         ]
@@ -601,9 +712,9 @@ class BlockExitArkCache:
         total_b = sum(lc.allocated_bytes() for lc in self.layers) + native_rec_b + native_idx_b
         global_kv_b = sum(lc.global_kv.allocated_bytes() for lc in self.layers if lc.global_kv is not None)
         gdn_b = sum(
-            lc.gdn_state.numel() * lc.gdn_state.element_size()
+            (lc.gdn_state.numel() * lc.gdn_state.element_size() if lc.gdn_state is not None else 0)
+            + (lc.integral_state.numel() * lc.integral_state.element_size() if lc.integral_state is not None else 0)
             for lc in self.layers
-            if lc.gdn_state is not None
         )
         elem = torch.tensor([], dtype=self.dtype).element_size()
         seq_t = max(self.seq_len, 1)
@@ -619,7 +730,7 @@ class BlockExitArkCache:
             dense_toks_sum * 2 * self.batch_size * self.config.num_kv_heads * self.config.head_dim * elem
             + native_rec_b
         )
-        adapted_layers = [lc for lc in self.layers if lc.global_kv is not None]
+        adapted_layers = [lc for lc in self.layers if lc.global_kv is not None and not lc.is_kept_reader]
         total_global_toks = sum(int(lc.global_kv.kv_lens.sum().item()) for lc in adapted_layers)
         total_evicted_slots = (
             max(len(adapted_layers), 1)
@@ -660,6 +771,8 @@ class BlockExitArkGDNLayer(nn.Module):
         layer_type = config.layer_types[layer_idx] if config.layer_types is not None else None
         self.is_native_recurrent = layer_type == "linear_attention"
         self.is_sliding_only = (self.sliding_window is not None) and not self.is_native_recurrent
+        self.is_kept_reader = (layer_idx in config.keep_reader_layers) and not self.is_native_recurrent and not self.is_sliding_only
+        self.has_integral_state = config.layer_uses_integral_state(layer_idx)
         self.native_teacher_attn: nn.Module | None = None
 
         if self.is_native_recurrent:
@@ -690,8 +803,8 @@ class BlockExitArkGDNLayer(nn.Module):
         self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
         self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
 
-        if self.is_sliding_only:
-            # Native O(1) sliding-window layer (e.g. Gemma 3 local layers): no side-adapter needed
+        if self.is_sliding_only or self.is_kept_reader:
+            # Native O(1) sliding-window layer or uncompressed full-softmax Reader layer: no side-adapter needed
             self.q_norm_rec = None
             self.k_norm_rec = None
             return
@@ -739,9 +852,22 @@ class BlockExitArkGDNLayer(nn.Module):
         nn.init.constant_(self.mass_proj.bias, -2.5)
         self.raw_mass_scale = nn.Parameter(torch.full((self.num_heads,), 0.54132485, dtype=torch.float32))
 
+        # 5. Optional Integral DeltaNet slow EMA state (`arXiv:2611.32063`):
+        #    X_t = lambda_h * S_t + (1 - lambda_h) * X_{t-1}, lambda_h ~ 1/1024, gated readout blend
+        if self.has_integral_state:
+            self.integral_lambda_logit = nn.Parameter(
+                torch.full((self.num_kv_heads,), -math.log(1023.0), dtype=torch.float32)
+            )
+            self.integral_gate_proj = nn.Linear(self.hidden_size, self.num_heads, bias=True)
+            nn.init.zeros_(self.integral_gate_proj.weight)
+            nn.init.constant_(self.integral_gate_proj.bias, -4.0)
+            self.integral_scale = nn.Parameter(
+                torch.full((1, self.num_heads, 1, self.head_dim), math.sqrt(self.head_dim))
+            )
+
     @property
     def is_adapted(self) -> bool:
-        return not self.is_sliding_only and not self.is_native_recurrent
+        return not self.is_sliding_only and not self.is_native_recurrent and not self.is_kept_reader
 
     @staticmethod
     def adapter_param_prefixes() -> tuple[str, ...]:
@@ -761,6 +887,7 @@ class BlockExitArkGDNLayer(nn.Module):
             "router_threshold",
             "mass_proj",
             "raw_mass_scale",
+            "integral_",
         )
 
     def _project_q_and_gate(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -941,7 +1068,7 @@ class BlockExitArkGDNLayer(nn.Module):
             o_bh = torch.matmul(torch.softmax(sc, dim=-1), v_s).to(x.dtype)
             return self._finish_attn_out(o_bh, q_gate)
 
-        if force_routing == "all_kv":
+        if self.is_kept_reader or force_routing == "all_kv":
             assert lc.global_kv is not None
             lc.global_kv.append_decode_step(k_exp, v, torch.ones((B, 1, H_kv), device=x.device, dtype=torch.bool))
             o_bh, _ = lc.global_kv.decode_attention(q_bh, scale=scale)
@@ -993,11 +1120,25 @@ class BlockExitArkGDNLayer(nn.Module):
             v_r_ev = lc.ring_v_r[:, :, ev_slot, :].unsqueeze(1)
             g_ev = lc.ring_g[:, :, ev_slot].unsqueeze(1)         # [B, 1, H_kv]
             b_ev = lc.ring_beta[:, :, ev_slot].unsqueeze(1)      # [B, 1, H_kv]
-            # Dummy query k_r_ev repeated to H_q just to advance the H_kv shared GDN state!
+            # Dummy query k_r_ev repeated to H_q just to advance the H_kv shared GDN (+ optional Integral) state!
             q_dummy = k_r_ev.repeat_interleave(G, dim=2)
-            _, lc.gdn_state = gdn_decode_step(
-                q_dummy, k_r_ev, v_r_ev, g_ev, b_ev, keep_mask=keep_j.unsqueeze(1), state=lc.gdn_state
-            )
+            if self.has_integral_state:
+                assert lc.gdn_state is not None and lc.integral_state is not None
+                lam_h = torch.sigmoid(self.integral_lambda_logit.float())
+                _, _, (lc.gdn_state, lc.integral_state) = integral_gdn_decode_step(
+                    q_dummy,
+                    k_r_ev,
+                    v_r_ev,
+                    g_ev,
+                    b_ev,
+                    lam_h,
+                    keep_mask=keep_j.unsqueeze(1),
+                    state=(lc.gdn_state, lc.integral_state),
+                )
+            else:
+                _, lc.gdn_state = gdn_decode_step(
+                    q_dummy, k_r_ev, v_r_ev, g_ev, b_ev, keep_mask=keep_j.unsqueeze(1), state=lc.gdn_state
+                )
             lc.d_eff = lc.d_eff * torch.exp(g_ev[:, 0].float().clamp(min=-80.0)) + (~keep_j).to(torch.float32)
 
         # 3. Compute current token's GDN projections & causal write-time router features (k_nov, v_norm, router_proj)
@@ -1092,14 +1233,21 @@ class BlockExitArkGDNLayer(nn.Module):
             o_glob, lse_glob = lc.global_kv.decode_attention(q_bh, scale=scale)
             o_E, lse_E = _merge_two_softmax(o_base, lse_base, o_glob, lse_glob)
 
-        # 6. Complementary GDN readout + decayed partition-ratio merge!
+        # 6. Complementary GDN (+ optional Integral EMA) readout + decayed partition-ratio merge!
         if force_routing in ("window_only", "no_gdn") or float(lc.d_eff.max().item()) <= 1e-6:
             o_merged = o_E
         else:
             assert lc.gdn_state is not None
             q_norm = F.normalize(q_r[:, 0].float(), p=2, dim=-1) * gdn_q_scale  # [B, H_q, D]
-            o_gdn = torch.einsum("bhgd,bhdk->bhgk", q_norm.view(B, H_kv, G, D), lc.gdn_state.float())
-            o_gdn_bh = o_gdn.reshape(B, H_q, 1, D) * self.gdn_scale.float()
+            q_v = q_norm.view(B, H_kv, G, D)
+            o_gdn = torch.einsum("bhgd,bhdk->bhgk", q_v, lc.gdn_state.float())
+            o_rec_bh = o_gdn.reshape(B, H_q, 1, D) * self.gdn_scale.float()
+            if self.has_integral_state:
+                assert lc.integral_state is not None
+                o_int = torch.einsum("bhgd,bhdk->bhgk", q_v, lc.integral_state.float())
+                o_int_bh = o_int.reshape(B, H_q, 1, D) * self.integral_scale.float()
+                g_int = torch.sigmoid(_safe_linear(self.integral_gate_proj, x)).transpose(1, 2).float()
+                o_rec_bh = (1.0 - g_int.unsqueeze(-1)) * o_rec_bh + g_int.unsqueeze(-1) * o_int_bh
 
             s_gdn = _safe_linear(self.mass_proj, x).transpose(1, 2).float()  # [B, H_q, 1]
             ms = F.softplus(self.raw_mass_scale).view(1, H_q, 1)
@@ -1107,7 +1255,7 @@ class BlockExitArkGDNLayer(nn.Module):
             has_D = d_rep > 1e-6
             log_d = torch.log1p(d_rep.clamp_min(0.0))
             w_E = torch.where(has_D, torch.sigmoid(ms * (lse_E - log_d - s_gdn)), torch.ones_like(lse_E))
-            o_merged = (w_E.unsqueeze(-1) * o_E.float() + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh).to(x.dtype)
+            o_merged = (w_E.unsqueeze(-1) * o_E.float() + (1.0 - w_E.unsqueeze(-1)) * o_rec_bh).to(x.dtype)
 
         return self._finish_attn_out(o_merged, q_gate)
 
@@ -1188,8 +1336,8 @@ class BlockExitArkGDNLayer(nn.Module):
                 lc.ring_v[:, :, slots, :] = v_bh[:, :, ring_start:T, :].to(lc.dtype)
             return self._finish_attn_out(o_bh, q_gate)
 
-        # Dense teacher parity mode (matches untouched HF teacher to floating-point rounding)
-        if force_routing == "all_kv":
+        # Uncompressed full-softmax Reader layer or dense teacher parity mode
+        if self.is_kept_reader or force_routing == "all_kv":
             if lc is not None:
                 assert lc.global_kv is not None
                 kv_lens = torch.full((B, H_kv), T, device=x.device, dtype=torch.int32)
@@ -1312,6 +1460,7 @@ class BlockExitArkGDNLayer(nn.Module):
             drop_mask[:, :, S : T - W] = ~keep_global[:, :, S : T - W]
 
         final_gdn_state: torch.Tensor | None = None
+        final_int_state: torch.Tensor | None = None
         final_d_eff = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
         if T > S + W and (force_routing not in ("window_only", "no_gdn") or lc is not None):
             # Shift K, V, g, beta right by W for exact W-delayed GDN!
@@ -1330,20 +1479,34 @@ class BlockExitArkGDNLayer(nn.Module):
             drop_sh[:, S + W :] = drop_ev_bth.to(torch.float32)
 
             d_eff_bh, final_d_eff = _decayed_evicted_count(g_sh.detach(), drop_sh)
-            o_gdn, final_gdn_state = gdn_prefill(
-                q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None, output_final_state=(lc is not None)
-            )
+            o_int: torch.Tensor | None = None
+            if self.has_integral_state:
+                lam_h = torch.sigmoid(self.integral_lambda_logit.float())
+                o_gdn, o_int, final_pair = integral_gdn_prefill(
+                    q_r, k_sh, v_sh, g_sh, b_sh, lam_h, keep_mask=None, output_final_state=(lc is not None)
+                )
+                if final_pair is not None:
+                    final_gdn_state, final_int_state = final_pair
+            else:
+                o_gdn, final_gdn_state = gdn_prefill(
+                    q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None, output_final_state=(lc is not None)
+                )
             if force_routing in ("window_only", "no_gdn"):
                 o_merged = o_E
             else:
-                o_gdn_bh = o_gdn.transpose(1, 2).float() * self.gdn_scale.float()
+                o_rec_bh = o_gdn.transpose(1, 2).float() * self.gdn_scale.float()
+                if self.has_integral_state:
+                    assert o_int is not None
+                    o_int_bh = o_int.transpose(1, 2).float() * self.integral_scale.float()
+                    g_int = torch.sigmoid(_safe_linear(self.integral_gate_proj, x)).transpose(1, 2).float()
+                    o_rec_bh = (1.0 - g_int.unsqueeze(-1)) * o_rec_bh + g_int.unsqueeze(-1) * o_int_bh
                 s_gdn = _safe_linear(self.mass_proj, x).transpose(1, 2).float()
                 ms = F.softplus(self.raw_mass_scale).view(1, H_q, 1)
                 d_rep = d_eff_bh.repeat_interleave(G, dim=1)
                 has_D = d_rep > 1e-6
                 log_d = torch.log1p(d_rep.clamp_min(0.0))
                 w_E = torch.where(has_D, torch.sigmoid(ms * (lse_E - log_d - s_gdn)), torch.ones_like(lse_E))
-                o_merged = (w_E.unsqueeze(-1) * o_E.float() + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh).to(x.dtype)
+                o_merged = (w_E.unsqueeze(-1) * o_E.float() + (1.0 - w_E.unsqueeze(-1)) * o_rec_bh).to(x.dtype)
         else:
             o_merged = o_E
 
@@ -1357,6 +1520,8 @@ class BlockExitArkGDNLayer(nn.Module):
                 lc.global_kv.append_packed_prefill(packed.k_pack, packed.v_pack, packed.kv_lens)
             if final_gdn_state is not None:
                 lc.gdn_state.copy_(final_gdn_state.float())
+            if final_int_state is not None and lc.integral_state is not None:
+                lc.integral_state.copy_(final_int_state.float())
             if T > 0:
                 lc.d_eff.copy_(final_d_eff)
 

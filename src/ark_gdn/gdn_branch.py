@@ -169,6 +169,144 @@ def gdn_decode_step(
     return _gdn_ref(q, k, v, g, beta_eff, initial_state=state, allow_neg_eigval=False)
 
 
+def _integral_gdn_ref(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    integral_lambda: torch.Tensor,
+    initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    allow_neg_eigval: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Exact FP32 sequential Integral DeltaNet (`arXiv:2611.32063`) supporting native GQA.
+
+    Fast associative state:
+        S_t = exp(g_t) * S_{t-1} + beta_t * outer(k_t, v_t - S_{t-1}^T k_t)
+    Slow integral EMA state (`lambda_h in [0, 1]`, typically ~1/1024):
+        X_t = lambda_h * S_t + (1 - lambda_h) * X_{t-1}
+    """
+    B, T, H_q, D = q.shape
+    H_kv = k.shape[2]
+    G = H_q // H_kv
+    scale = D ** -0.5
+
+    lam_vec = integral_lambda.to(device=q.device, dtype=torch.float32).reshape(-1)
+    if lam_vec.numel() != H_kv:
+        raise ValueError(f"integral_lambda must have H_kv={H_kv} elements, got {tuple(integral_lambda.shape)}")
+    lam = lam_vec.view(1, H_kv, 1, 1)
+    one_minus_lam = 1.0 - lam
+
+    q_n = F.normalize(q.float(), p=2, dim=-1) * scale
+    k_n = F.normalize(k.float(), p=2, dim=-1)
+    v_f = v.float()
+    g_f = g.float()
+    b_f = beta.float() * (2.0 if allow_neg_eigval else 1.0)
+
+    if initial_state is not None:
+        state_s = initial_state[0].float().clone()
+        state_x = initial_state[1].float().clone()
+    else:
+        state_s = torch.zeros((B, H_kv, D, D), device=q.device, dtype=torch.float32)
+        state_x = torch.zeros((B, H_kv, D, D), device=q.device, dtype=torch.float32)
+
+    if T == 0:
+        empty = torch.empty((B, 0, H_q, D), device=q.device, dtype=q.dtype)
+        return empty, empty.clone(), (state_s, state_x)
+
+    outs_gdn = []
+    outs_int = []
+    for t in range(T):
+        decay = torch.exp(g_f[:, t, :])[:, :, None, None]
+        state_s = state_s * decay
+        kt = k_n[:, t, :, :]
+        vt = v_f[:, t, :, :]
+        bt = b_f[:, t, :, None]
+        pred = torch.einsum("bhdk,bhd->bhk", state_s, kt)
+        delta = (vt - pred) * bt
+        state_s = state_s + torch.einsum("bhd,bhk->bhdk", kt, delta)
+        state_x = lam * state_s + one_minus_lam * state_x
+
+        qt = q_n[:, t, :, :].view(B, H_kv, G, D)
+        outs_gdn.append(torch.einsum("bhgd,bhdk->bhgk", qt, state_s).reshape(B, H_q, D))
+        outs_int.append(torch.einsum("bhgd,bhdk->bhgk", qt, state_x).reshape(B, H_q, D))
+
+    return torch.stack(outs_gdn, dim=1).to(q.dtype), torch.stack(outs_int, dim=1).to(q.dtype), (state_s, state_x)
+
+
+def integral_gdn_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    integral_lambda: torch.Tensor,
+    keep_mask: torch.Tensor | None = None,
+    initial_state: tuple[torch.Tensor, torch.Tensor] | None = None,
+    output_final_state: bool = False,
+    allow_neg_eigval: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+    """GQA shared-state Integral DeltaNet prefill returning `(o_gdn, o_int, final_states)`."""
+    beta_eff = beta if keep_mask is None else beta * (~keep_mask).to(beta.dtype)
+    if allow_neg_eigval:
+        beta_eff = beta_eff * 2.0
+    o_gdn, o_int, final_states = _integral_gdn_ref(
+        q, k, v, g, beta_eff, integral_lambda, initial_state=initial_state, allow_neg_eigval=False
+    )
+    return o_gdn, o_int, (final_states if output_final_state else None)
+
+
+def integral_gdn_decode_step(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    integral_lambda: torch.Tensor,
+    keep_mask: torch.Tensor | None,
+    state: tuple[torch.Tensor, torch.Tensor],
+    allow_neg_eigval: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Single-token Integral DeltaNet decode step advancing both fast S and slow EMA X states."""
+    B, _, H_q, D = q.shape
+    H_kv = k.shape[2]
+    G = H_q // H_kv
+    beta_eff = beta if keep_mask is None else beta * (~keep_mask).to(beta.dtype)
+    if allow_neg_eigval:
+        beta_eff = beta_eff * 2.0
+
+    state_s, state_x = state
+    if HAS_FLA_GDN and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+        lam_vec = integral_lambda.to(device=q.device, dtype=torch.float32).reshape(-1)
+        if lam_vec.numel() != H_kv:
+            raise ValueError(f"integral_lambda must have H_kv={H_kv} elements, got {tuple(integral_lambda.shape)}")
+        lam = lam_vec.view(1, H_kv, 1, 1)
+        # Pre-normalize k in FP32 to match `_integral_gdn_ref` (`F.normalize`, eps=1e-12) instead of
+        # FLA's internal `rsqrt(sum(k^2) + 1e-6)` which diverges for small nonzero keys (S1).
+        k_norm = F.normalize(k.float(), p=2, dim=-1).to(k.dtype)
+        _, new_s = fused_recurrent_gated_delta_rule(
+            q=k_norm,
+            k=k_norm,
+            v=v,
+            g=g.float(),
+            beta=beta_eff,
+            initial_state=state_s,
+            output_final_state=True,
+            use_qk_l2norm_in_kernel=False,
+        )
+        new_s_f = new_s.float()
+        new_x = lam * new_s_f + (1.0 - lam) * state_x.float()
+        q_norm = F.normalize(q[:, 0].float(), p=2, dim=-1) * (D ** -0.5)
+        q_v = q_norm.view(B, H_kv, G, D)
+        o_gdn = torch.einsum("bhgd,bhdk->bhgk", q_v, new_s_f).reshape(B, 1, H_q, D).to(q.dtype)
+        o_int = torch.einsum("bhgd,bhdk->bhgk", q_v, new_x).reshape(B, 1, H_q, D).to(q.dtype)
+        return o_gdn, o_int, (new_s_f, new_x)
+
+    return _integral_gdn_ref(
+        q, k, v, g, beta_eff, integral_lambda, initial_state=(state_s, state_x), allow_neg_eigval=False
+    )
+
+
 # ---------------------------------------------------------------------------
 # Ark v1 scalar-gated normalized linear attention baseline (1 + elu, log-space)
 # Used for apples-to-apples Ark v1 vs Ark-GDN ablations on RTX 3090 / Colab.

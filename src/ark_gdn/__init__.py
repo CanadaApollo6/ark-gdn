@@ -15,6 +15,7 @@ from ark_gdn.distill import (
     inject_mixed_boundary_repetitions,
     stage3b_kl_anchored_sft,
 )
+from ark_gdn.gdn_branch import integral_gdn_decode_step, integral_gdn_prefill
 from ark_gdn.layer import ArkGDNLayer
 from ark_gdn.model import ArkGDNForCausalLM
 
@@ -32,4 +33,6 @@ __all__ = [
     "inject_mixed_boundary_repetitions",
     "find_bf16_moe_router_params",
     "stage3b_kl_anchored_sft",
+    "integral_gdn_prefill",
+    "integral_gdn_decode_step",
 ]

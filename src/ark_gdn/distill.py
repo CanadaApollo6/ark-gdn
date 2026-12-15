@@ -28,7 +28,7 @@ from ark_gdn.block_exit import (
     _safe_linear,
 )
 from ark_gdn.config import ArkGDNConfig
-from ark_gdn.gdn_branch import gdn_prefill
+from ark_gdn.gdn_branch import gdn_prefill, integral_gdn_prefill
 from ark_gdn.layer import apply_rope
 from ark_gdn.model import ArkGDNForCausalLM
 from ark_gdn.routing import AdaptiveBudgetController
@@ -1095,6 +1095,9 @@ def convert_hf_to_block_exit_adapter(
     gdn_k_lora_rank: int = 64,
     gdn_v_lora_rank: int = 32,
     kv_block_size: int = 32,
+    keep_reader_layers: tuple[int, ...] | list[int] = (),
+    use_integral_state: bool = False,
+    integral_layers: tuple[int, ...] | list[int] = (),
     share_backbone: bool = False,
 ) -> BlockExitArkGDNForCausalLM:
     """Wrap a pretrained HF Llama / Qwen2 / Qwen3 / Gemma 3 CausalLM with a frozen-backbone Block-Exit Ark-GDN side-adapter.
@@ -1250,6 +1253,9 @@ def convert_hf_to_block_exit_adapter(
         gdn_k_lora_rank=gdn_k_lora_rank,
         gdn_v_lora_rank=gdn_v_lora_rank,
         kv_block_size=kv_block_size,
+        keep_reader_layers=keep_reader_layers,  # type: ignore[arg-type]
+        use_integral_state=use_integral_state,
+        integral_layers=integral_layers,  # type: ignore[arg-type]
     )
 
     ref_param = inner.embed_tokens.weight
@@ -1587,10 +1593,22 @@ def stage1_block_exit_transfer(
                 drop_sh[:, S + W :] = drop_ev.to(torch.float32)
 
                 d_eff_bh, _ = _decayed_evicted_count(g_sh.detach(), drop_sh)
-                o_gdn, _ = gdn_prefill(q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None)
-                o_gdn_bh = o_gdn.transpose(1, 2).float() * m.gdn_scale.float()
+                o_int: torch.Tensor | None = None
+                if m.has_integral_state:
+                    lam_h = torch.sigmoid(m.integral_lambda_logit.float())
+                    o_gdn, o_int, _ = integral_gdn_prefill(
+                        q_r, k_sh, v_sh, g_sh, b_sh, lam_h, keep_mask=None
+                    )
+                else:
+                    o_gdn, _ = gdn_prefill(q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None)
+                o_rec_bh = o_gdn.transpose(1, 2).float() * m.gdn_scale.float()
+                if m.has_integral_state:
+                    assert o_int is not None
+                    o_int_bh = o_int.transpose(1, 2).float() * m.integral_scale.float()
+                    g_int = torch.sigmoid(_safe_linear(m.integral_gate_proj, h)).transpose(1, 2).float()
+                    o_rec_bh = (1.0 - g_int.unsqueeze(-1)) * o_rec_bh + g_int.unsqueeze(-1) * o_int_bh
 
-                err_D = (o_gdn_bh - o_D).pow(2).sum(dim=-1)
+                err_D = (o_rec_bh - o_D).pow(2).sum(dim=-1)
                 norm_D = o_D.pow(2).sum(dim=-1).clamp_min(1e-4)
                 has_any_D_teacher = bool(has_D_teacher.any().item())
                 loss_g = (
@@ -1605,7 +1623,7 @@ def stage1_block_exit_transfer(
                 has_D = d_rep > 1e-6
                 log_d = torch.log1p(d_rep.clamp_min(0.0))
                 w_E = torch.where(has_D, torch.sigmoid(ms * (lse_E - log_d - s_gdn)), torch.ones_like(lse_E))
-                o_merged = w_E.unsqueeze(-1) * o_E + (1.0 - w_E.unsqueeze(-1)) * o_gdn_bh
+                o_merged = w_E.unsqueeze(-1) * o_E + (1.0 - w_E.unsqueeze(-1)) * o_rec_bh
                 err_f = (o_merged - o_full).pow(2).sum(dim=-1)
                 norm_f = o_full.pow(2).sum(dim=-1).clamp_min(1e-4)
                 has_any_D = bool(has_D_mask.any().item())
@@ -1620,7 +1638,7 @@ def stage1_block_exit_transfer(
                 )
             layer_loss.backward()
             step_loss += float(layer_loss.item())
-            del scores_dense, scores_teacher, p_full, o_full, o_E, o_D, o_gdn, o_gdn_bh, o_merged, layer_loss
+            del scores_dense, scores_teacher, p_full, o_full, o_E, o_D, o_gdn, o_int, o_rec_bh, o_merged, layer_loss
 
         torch.nn.utils.clip_grad_norm_(train_params, 1.0)
         opt.step()
@@ -2359,6 +2377,8 @@ def export_side_adapter(
         or model.config.attn_output_gate
         or model.config.layer_types is not None
         or model.config.hc_count != 1
+        or bool(model.config.keep_reader_layers)
+        or model.config.use_integral_state
     )
     meta["m3tis_adapter_version"] = 2 if is_v3_or_extended else 1
     if base_model_id is not None:
@@ -2394,6 +2414,8 @@ def export_side_adapter(
         "gdn_scale",
         "q_norm_rec",
         "k_norm_rec",
+        "integral_lambda_logit",
+        "integral_scale",
     )
     raw_state = model.adapter_state_dict()
     state = {
@@ -2451,10 +2473,16 @@ def load_side_adapter(
     meta: dict[str, object] = {}
     pending_router_cfg: tuple[str, float, float] | None = None
     if not cfg_file.exists():
-        if model.config.hc_count != 1:
+        if (
+            model.config.hc_count != 1
+            or model.config.keep_reader_layers
+            or model.config.use_integral_state
+        ):
             raise ValueError(
                 f"Side-adapter {ad_path} is missing adapter_config.json, which is required "
-                f"for multi-stream models (hc_count={model.config.hc_count})"
+                f"for extended models (hc_count={model.config.hc_count}, "
+                f"keep_reader_layers={model.config.keep_reader_layers}, "
+                f"use_integral_state={model.config.use_integral_state})"
             )
     else:
         meta = json.loads(cfg_file.read_text())
@@ -2468,6 +2496,25 @@ def load_side_adapter(
             if val != getattr(model.config, key):
                 raise ValueError(
                     f"Side-adapter {key}={val!r} does not match model.config.{key}={getattr(model.config, key)!r}"
+                )
+        raw_use_integral = meta.get("use_integral_state", False)
+        if not isinstance(raw_use_integral, bool):
+            raise ValueError(f"Side-adapter use_integral_state must be bool, got {raw_use_integral!r}")
+        if raw_use_integral != model.config.use_integral_state:
+            raise ValueError(
+                f"Side-adapter use_integral_state={raw_use_integral!r} does not match "
+                f"model.config.use_integral_state={model.config.use_integral_state!r}"
+            )
+        for key in ("keep_reader_layers", "integral_layers"):
+            raw_list = meta.get(key, ())
+            if isinstance(raw_list, (str, bytes)) or not isinstance(raw_list, (list, tuple)):
+                raise ValueError(f"Side-adapter {key} must be a list of ints, got {raw_list!r}")
+            if any(isinstance(i, bool) or not isinstance(i, int) for i in raw_list):
+                raise ValueError(f"Side-adapter {key} entries must be ints, got {raw_list!r}")
+            norm_tuple = tuple(sorted(set(raw_list)))
+            if norm_tuple != getattr(model.config, key):
+                raise ValueError(
+                    f"Side-adapter {key}={norm_tuple!r} does not match model.config.{key}={getattr(model.config, key)!r}"
                 )
         # Defer routing config mutation until ALL weight & router sidecar files validate cleanly (S8).
         if "router_sem_mode" in meta:
