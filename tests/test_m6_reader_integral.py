@@ -944,3 +944,382 @@ def test_scripts_moe_router_resume_and_eval_teacher_parity_s1_s3_s4(tmp_path: Pa
     assert rep["arms"]["teacher_all_kv"]["single_niah"]["32"]["avg_total_cache_frac"] != 1.0
 
 
+def _make_tiny_qwen4_moe_2full(*, indexer_budget: int = 32, seed: int = 41):
+    from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
+
+    torch.manual_seed(seed)
+    cfg = Qwen4MoeTextConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=8,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        partial_rotary_factor=0.5,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 2,
+        ple_layer_ids=[2],
+        hc_count=4,
+        hc_lowrank=16,
+        ple_embed_dim=32,
+        ngram_vocab_size_base=512,
+        make_ngram_vocab_size_divisible_by=64,
+        split_ngram_parts=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        indexer_budget=indexer_budget,
+        indexer_compress_ratio=4,
+        indexer_head_dim=16,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        max_position_embeddings=512,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    model = Qwen4MoeForCausalLM(cfg).eval()
+    # Non-trivial projections ensure QSA top-k masking materially changes logits past indexer_budget.
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "weight" in name and p.ndim >= 2:
+                p.normal_(0.0, 0.15)
+    return cfg, model
+
+
+@pytest.mark.parametrize("reader_layer,adapted_layer", [(7, 3), (3, 7)])
+def test_qwen4_moe_qsa_kept_reader_past_budget_and_streaming_parity(reader_layer: int, adapted_layer: int) -> None:
+    """Kept Reader layers on QSA-indexed Qwen4 models dispatch through native_teacher_attn past indexer_budget."""
+    from ark_gdn.block_exit import BlockExitArkCache
+    from ark_gdn.distill import (
+        convert_hf_to_block_exit_adapter,
+        stage1_block_exit_transfer,
+        stage3_block_exit_kl_recovery,
+        stage3b_kl_anchored_sft,
+    )
+
+    _, hf_model = _make_tiny_qwen4_moe_2full(indexer_budget=32)
+    student = convert_hf_to_block_exit_adapter(
+        hf_model,
+        sink_tokens=4,
+        local_window=16,
+        block_span=4,
+        target_global_kv_budget=0.25,
+        gdn_q_lora_rank=8,
+        gdn_k_lora_rank=8,
+        gdn_v_lora_rank=8,
+        kv_block_size=8,
+        keep_reader_layers=(reader_layer,),
+        share_backbone=True,
+    ).eval()
+
+    assert student.layers[reader_layer].mixer.is_kept_reader
+    assert not student.layers[reader_layer].mixer.is_adapted
+    assert student.layers[reader_layer].mixer.native_teacher_attn is hf_model.model.layers[reader_layer].self_attn
+    assert student.layers[adapted_layer].mixer.is_adapted
+    assert not student.layers[adapted_layer].mixer.is_kept_reader
+
+    # 0. Unit-offset (1 + weight) QK-RMSNorm must be preserved on Qwen4MoeTextRMSNorm (and any unknown
+    #    zero-centered RMSNorm via functional probe), so dense path matches HF below indexer_budget!
+    from ark_gdn.distill import _is_unit_offset_rmsnorm
+    from ark_gdn.layer import RMSNorm
+
+    src_qn = hf_model.model.layers[adapted_layer].self_attn.q_norm
+    src_kn = hf_model.model.layers[adapted_layer].self_attn.k_norm
+    assert _is_unit_offset_rmsnorm(src_qn) is True
+    assert torch.allclose(student.layers[adapted_layer].mixer.q_norm.weight.float(), 1.0 + src_qn.weight.float())
+    assert torch.allclose(student.layers[adapted_layer].mixer.k_norm.weight.float(), 1.0 + src_kn.weight.float())
+    assert torch.allclose(student.layers[adapted_layer].mixer.q_norm_rec.weight.float(), 1.0 + src_qn.weight.float())
+    assert torch.allclose(student.layers[adapted_layer].mixer.k_norm_rec.weight.float(), 1.0 + src_kn.weight.float())
+
+    class _CustomZeroCenteredRMSNorm(torch.nn.Module):
+        def __init__(self, dim: int, eps: float = 1e-6) -> None:
+            super().__init__()
+            self.eps = eps
+            self.weight = torch.nn.Parameter(torch.zeros(dim))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            xf = x.float()
+            y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+            return (y * (1.0 + self.weight.float())).type_as(x)
+
+    assert _is_unit_offset_rmsnorm(_CustomZeroCenteredRMSNorm(16)) is True
+    assert _is_unit_offset_rmsnorm(RMSNorm(16)) is False
+    # S3: non-constant probe rejects biased LayerNorm (e.g. w=0.1, b=1.0)
+    ln_biased = torch.nn.LayerNorm(16)
+    with torch.no_grad():
+        ln_biased.weight.fill_(0.1)
+        ln_biased.bias.fill_(1.0)
+    assert _is_unit_offset_rmsnorm(ln_biased) is False
+
+    torch.manual_seed(99)
+    ids = torch.randint(3, 250, (1, 96), dtype=torch.long)  # 3x indexer_budget=32
+
+    # Below indexer_budget (T=16 <= 32), disabling native_teacher_attn must STILL match HF exact logits
+    # (catches any missing +1.0 RMSNorm offset, RoPE mismatch, or gate mismatch on Qwen4Moe).
+    with torch.no_grad():
+        hf_short = hf_model(ids[:, :16], use_cache=False).logits
+        saved_all = [blk.mixer.native_teacher_attn for blk in student.layers]
+        for blk in student.layers:
+            blk.mixer.native_teacher_attn = None
+        dense_short = student(ids[:, :16], force_routing="all_kv")
+        for blk, orig in zip(student.layers, saved_all):
+            blk.mixer.native_teacher_attn = orig
+    assert (hf_short - dense_short).abs().max().item() < 1e-5, (
+        "dense all_kv path below indexer_budget must match HF Qwen4Moe exact logits"
+    )
+
+    # 1. Kept Reader actually uses QSA indexer under learned & window_only routing (diverges from dense SDPA fallback)
+    with torch.no_grad():
+        learned_qsa = student(ids, routing_policy="threshold", force_routing="learned")
+        win_qsa = student(ids, routing_policy="threshold", force_routing="window_only")
+        saved_native = student.layers[reader_layer].mixer.native_teacher_attn
+        student.layers[reader_layer].mixer.native_teacher_attn = None
+        learned_dense = student(ids, routing_policy="threshold", force_routing="learned")
+        win_dense = student(ids, routing_policy="threshold", force_routing="window_only")
+        student.layers[reader_layer].mixer.native_teacher_attn = saved_native
+
+    assert (learned_qsa - learned_dense).abs().max().item() > 1e-3, (
+        "kept QSA Reader must diverge from unindexed dense SDPA past indexer_budget"
+    )
+    assert (win_qsa - win_dense).abs().max().item() > 1e-3
+
+    # 2. Streaming prefill (80) + 16 single-token decode steps:
+    #    (a) Kept QSA Reader layer's streaming prefill + 16 decode outputs must match an independent
+    #        HF `Qwen4MoeTextAttention` + HF `DynamicCache` oracle on the identical pre-attn inputs!
+    #    (b) End-to-end prefill (80) matches uncached prefill(80), and for reader_layer=7 (where earlier
+    #        indexed layer 3 stays empty in `hf_cache`, guarding `layer_idx=indexed_ref_layer` in
+    #        `_teacher_indexed_ctx`), all 16 decode steps match full uncached prefill(96) to < 1e-4!
+    from transformers.cache_utils import DynamicCache
+    from transformers.masking_utils import create_compression_mask
+
+    captured_h: list[torch.Tensor] = []
+    captured_o: list[torch.Tensor] = []
+    reader_mixer = student.layers[reader_layer].mixer
+
+    def _capture_reader(_mod, inp, out):
+        captured_h.append(inp[0].detach().clone())
+        captured_o.append(out.detach().clone())
+
+    hook = reader_mixer.register_forward_hook(_capture_reader)
+    try:
+        with torch.no_grad():
+            pre_uncached = student(ids[:, :80], routing_policy="threshold", force_routing="learned")
+            cache = student.create_cache(1, dtype=torch.float32, device=ids.device)
+            assert cache.layers[reader_layer].is_native_indexed_reader is True
+            assert cache.layers[reader_layer].global_kv is None
+            assert cache.layers[reader_layer].allocated_bytes() == 0
+
+            captured_h.clear()
+            captured_o.clear()
+            pre = student(ids[:, :80], cache=cache, routing_policy="threshold", force_routing="learned")
+            decs = [pre]
+            for pos in range(80, ids.shape[1]):
+                decs.append(
+                    student(ids[:, pos : pos + 1], cache=cache, routing_policy="threshold", force_routing="learned")
+                )
+            stream_logits = torch.cat(decs, dim=1)
+    finally:
+        hook.remove()
+
+    assert (pre - pre_uncached).abs().max().item() < 1e-5
+    assert len(captured_h) == 17  # 1 prefill + 16 decode steps
+
+    # Independent HF oracle on the exact same pre-attn hidden states (prefill 80 + 16 decode steps)
+    ref_cache = DynamicCache(config=hf_model.config)
+    ref_attn = hf_model.model.layers[reader_layer].self_attn
+    ref_rot = hf_model.model.rotary_emb
+    offset = 0
+    with torch.no_grad():
+        for step_idx, (h_step, o_student) in enumerate(zip(captured_h, captured_o)):
+            step_t = h_step.shape[1]
+            pos_ids = (torch.arange(step_t, device=h_step.device) + offset).view(1, 1, -1).expand(3, 1, -1)
+            pos_emb = ref_rot(h_step, pos_ids)
+            comp_mask = create_compression_mask(
+                config=hf_model.config,
+                inputs_embeds=h_step[:, :, :1],
+                attention_mask=None,
+                cache=ref_cache,
+                layer_idx=reader_layer,
+            )
+            o_ref, _ = ref_attn(
+                hidden_states=h_step,
+                position_embeddings=pos_emb,
+                attention_mask=comp_mask,
+                cache=ref_cache,
+            )
+            assert (o_student - o_ref).abs().max().item() < 1e-6, (
+                f"kept QSA Reader diverged from HF oracle at step {step_idx} (offset={offset})"
+            )
+            offset += step_t
+
+    if reader_layer == 7:
+        # Guard end-to-end streaming decode parity against full 96-token uncached prefill when earlier
+        # indexed layer 3 is adapted (empty in hf_cache).
+        assert (stream_logits[:, 80:] - learned_qsa[:, 80:]).abs().max().item() < 1e-4
+        assert torch.equal(stream_logits[:, 80:].argmax(dim=-1), learned_qsa[:, 80:].argmax(dim=-1))
+
+    # 3. hf_cache populated ONLY on kept QSA Reader layer (adapted layer stayed empty) + exact memory_stats()
+    assert cache.hf_cache.layers[reader_layer].get_seq_length() == 96
+    assert cache.hf_cache.layers[adapted_layer].get_seq_length() == 0
+    st = cache.memory_stats()
+    lay_r = cache.hf_cache.layers[reader_layer]
+    idx_b = lay_r.keys.numel() * lay_r.keys.element_size() + lay_r.values.numel() * lay_r.values.element_size()
+    idx_b += sum(t.numel() * t.element_size() for t in lay_r.compressed_states.values())
+    idx_b += sum(t.numel() * t.element_size() for t in lay_r.compression_tails.values())
+    base_ark_b = sum(lc.allocated_bytes() for lc in cache.layers)
+    expected_total_mib = (base_ark_b + idx_b) / (1024.0 ** 2) + st["native_recurrent_state_mib"]
+    assert abs(st["total_allocated_mib"] - expected_total_mib) < 1e-6
+
+    # Validation guards for explicit native_indexed_reader_layers (S2)
+    with pytest.raises(ValueError, match="subset of keep_reader_layers"):
+        BlockExitArkCache(
+            student.config,
+            1,
+            dtype=torch.float32,
+            device=ids.device,
+            hf_text_config=student._hf_text_config,
+            native_indexed_reader_layers=(adapted_layer,),
+        )
+    with pytest.raises(ValueError, match="entries must be ints"):
+        BlockExitArkCache(
+            student.config,
+            1,
+            dtype=torch.float32,
+            device=ids.device,
+            hf_text_config=student._hf_text_config,
+            native_indexed_reader_layers=(True,),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="entries must be ints"):
+        BlockExitArkCache(
+            student.config,
+            1,
+            dtype=torch.float32,
+            device=ids.device,
+            hf_text_config=student._hf_text_config,
+            native_indexed_reader_layers=(torch.tensor(True),),  # type: ignore[arg-type]
+        )
+    # Plain full-attention Reader (no 'indexed_attention' in hf_text_config) must be rejected fail-fast
+    plain_cfg = _tiny_cfg(keep_reader_layers=(1,))
+    with pytest.raises(ValueError, match="must target 'indexed_attention' layers"):
+        BlockExitArkCache(
+            plain_cfg,
+            1,
+            dtype=torch.float32,
+            device=ids.device,
+            hf_text_config=None,
+            native_indexed_reader_layers=(1,),
+        )
+    # Integer-indexable types (e.g. torch scalar / np.int64 via operator.index) are accepted
+    c_idx = BlockExitArkCache(
+        student.config,
+        1,
+        dtype=torch.float32,
+        device=ids.device,
+        hf_text_config=student._hf_text_config,
+        native_indexed_reader_layers=(torch.tensor(reader_layer, dtype=torch.int64),),  # type: ignore[arg-type]
+    )
+    assert c_idx.layers[reader_layer].is_native_indexed_reader is True
+
+    # 4. Stage 1 + Stage 3 (grad_checkpointing=True, teacher_tlce=True) + Stage 3b run cleanly past budget
+    #    and propagate finite gradients across the kept QSA Reader layer to the adapted layer.
+    batches = [ids, torch.randint(3, 250, (1, 96), dtype=torch.long)]
+    m1 = stage1_block_exit_transfer(student, batches, lr=5e-3, max_steps=1)
+    assert m1.steps == 1 and torch.isfinite(torch.tensor(m1.end_loss))
+
+    student.set_gradient_checkpointing(True)
+    before_w = student.layers[adapted_layer].mixer.gdn_scale.detach().clone()
+    m3 = stage3_block_exit_kl_recovery(
+        student, batches[:1], teacher=None, lr=2e-3, max_steps=1, grad_accum=1, teacher_tlce=True, tlce_threshold=0.0
+    )
+    assert m3.steps == 1 and torch.isfinite(torch.tensor(m3.end_loss))
+    after_w = student.layers[adapted_layer].mixer.gdn_scale.detach().clone()
+    assert not torch.equal(before_w, after_w), "adapted layer must update through checkpointed QSA kept Reader"
+
+    m3b = stage3b_kl_anchored_sft(
+        student,
+        batches[:1],
+        teacher=None,
+        lr=1e-3,
+        max_steps=1,
+        grad_accum=1,
+        kl_weight=1.0,
+        ce_weight=0.5,
+        teacher_tlce=True,
+        tlce_threshold=0.0,
+    )
+    assert m3b.steps == 1 and torch.isfinite(torch.tensor(m3b.end_loss))
+    student.set_gradient_checkpointing(False)
+
+    # S1: calibrate_block_exit_thresholds must supply teacher_indexed_ctx on kept QSA Reader layers
+    cal_frac = calibrate_block_exit_thresholds(student, batches, target_global_kv_budget=0.25)
+    assert 0.0 < cal_frac <= 1.0
+    assert torch.isfinite(student.layers[adapted_layer].mixer.router_threshold).all()
+
+    # 5. CUDA BF16 autocast calibration-vs-forward parity (R2-1) and generate() smoke check
+    if torch.cuda.is_available():
+        _, hf_cuda = _make_tiny_qwen4_moe_2full(indexer_budget=32, seed=42 + reader_layer)
+        hf_cuda = hf_cuda.to(device="cuda", dtype=torch.bfloat16).eval()
+        st_cuda = convert_hf_to_block_exit_adapter(
+            hf_cuda,
+            sink_tokens=4,
+            local_window=16,
+            block_span=4,
+            target_global_kv_budget=0.25,
+            gdn_q_lora_rank=8,
+            gdn_k_lora_rank=8,
+            gdn_v_lora_rank=8,
+            kv_block_size=8,
+            keep_reader_layers=(reader_layer,),
+            share_backbone=True,
+        ).eval()
+        ids_cuda = ids.to("cuda")
+
+        # Record every block's input and output during BF16-autocast calibration and verify exact match
+        # against a subsequent BF16-autocast forward pass with the calibrated thresholds.
+        cal_io: list[tuple[torch.Tensor, torch.Tensor]] = []
+        fwd_io: list[tuple[torch.Tensor, torch.Tensor]] = []
+        active_buf = cal_io
+
+        def _make_blk_hook():
+            def _hook(_mod, inp, out):
+                active_buf.append((inp[0].detach().cpu(), out.detach().cpu()))
+
+            return _hook
+
+        hooks = [blk.register_forward_hook(_make_blk_hook()) for blk in st_cuda.layers]
+        try:
+            cal_cuda = calibrate_block_exit_thresholds(
+                st_cuda, [ids_cuda], target_global_kv_budget=0.25, amp_dtype=torch.bfloat16
+            )
+            assert 0.0 < cal_cuda <= 1.0
+            active_buf = fwd_io
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                _ = st_cuda(ids_cuda, routing_policy="threshold", force_routing="learned")
+        finally:
+            for h in hooks:
+                h.remove()
+
+        assert len(cal_io) == len(st_cuda.layers) and len(fwd_io) == len(st_cuda.layers)
+        for li, ((cin, cout), (fin, fout)) in enumerate(zip(cal_io, fwd_io)):
+            assert (cin.float() - fin.float()).abs().max().item() == 0.0, (
+                f"CUDA BF16 calibration input mismatch vs forward at layer {li} (reader_layer={reader_layer})"
+            )
+            assert (cout.float() - fout.float()).abs().max().item() == 0.0, (
+                f"CUDA BF16 calibration output mismatch vs forward at layer {li} (reader_layer={reader_layer})"
+            )
+
+        if reader_layer == 7:
+            gen, g_cache = st_cuda.generate(ids_cuda[:, :80], max_new_tokens=6, temperature=0.0, force_routing="learned")
+            assert gen.shape == (1, 86)
+            assert g_cache.seq_len == 86
+            assert g_cache.hf_cache.layers[7].get_seq_length() == 86
+            assert g_cache.hf_cache.layers[3].get_seq_length() == 0
+            g_st = g_cache.memory_stats()
+            assert g_st["total_allocated_mib"] > 0.0 and g_st["dense_kv_mib"] > 0.0
+
+

@@ -34,6 +34,8 @@ untouched teacher to floating-point rounding under `force_routing="all_kv"`.
 from __future__ import annotations
 
 import math
+import operator
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -494,6 +496,7 @@ class BlockExitLayerCache:
         sliding_window: int | None = None,
         is_native_recurrent: bool = False,
         is_kept_reader: bool = False,
+        is_native_indexed_reader: bool = False,
         use_integral_state: bool = False,
     ) -> None:
         B = batch_size
@@ -509,6 +512,7 @@ class BlockExitLayerCache:
         self.sliding_window = sliding_window
         self.is_native_recurrent = bool(is_native_recurrent)
         self.is_kept_reader = bool(is_kept_reader)
+        self.is_native_indexed_reader = bool(is_kept_reader and is_native_indexed_reader)
         self.use_integral_state = bool(use_integral_state)
         self.integral_state: torch.Tensor | None = None
 
@@ -528,6 +532,11 @@ class BlockExitLayerCache:
             return
 
         if self.is_kept_reader:
+            if self.is_native_indexed_reader:
+                # Uncompressed QSA-indexed Reader layer: KV and compressed indexer states live in `hf_cache`.
+                self.global_kv = None
+                self.gdn_state = None
+                return
             # Uncompressed full-softmax Reader layer (`arXiv:2611.32063`): paged full KV only, no GDN/router state
             self.global_kv = PagedLayerKV(
                 B, H_kv, D, block_size=config.kv_block_size, dtype=dtype, device=device, initial_blocks=initial_blocks
@@ -601,6 +610,8 @@ class BlockExitLayerCache:
         if self.sliding_window is not None:
             return 2 * B * H_kv * self.sliding_window * D * elem
         if self.is_kept_reader:
+            if self.is_native_indexed_reader:
+                return 0
             assert self.global_kv is not None
             return self.global_kv.allocated_bytes()
         S, W = self.config.sink_tokens, self.config.local_window
@@ -669,6 +680,7 @@ class BlockExitArkCache:
         device: torch.device | str = "cuda",
         initial_blocks: int = 8,
         hf_text_config: object | None = None,
+        native_indexed_reader_layers: Iterable[int] | None = None,
     ) -> None:
         self.config = config
         self.batch_size = batch_size
@@ -681,7 +693,45 @@ class BlockExitArkCache:
         has_ple = bool(getattr(hf_text_config, "ple_layer_ids", None)) if hf_text_config is not None else False
         raw_hf_ltypes = getattr(hf_text_config, "layer_types", None) if hf_text_config is not None else None
         has_indexed = raw_hf_ltypes is not None and any(lt == "indexed_attention" for lt in raw_hf_ltypes)
-        if has_native_rec or has_ple or has_indexed:
+        if native_indexed_reader_layers is None:
+            indexed_reader_set = (
+                {
+                    i
+                    for i in config.keep_reader_layers
+                    if raw_hf_ltypes is not None and i < len(raw_hf_ltypes) and raw_hf_ltypes[i] == "indexed_attention"
+                }
+            )
+        else:
+            if isinstance(native_indexed_reader_layers, (str, bytes)):
+                raise ValueError(
+                    f"native_indexed_reader_layers must be an iterable of integer layer indices, got {native_indexed_reader_layers!r}"
+                )
+            indexed_reader_set = set()
+            for item in native_indexed_reader_layers:
+                if isinstance(item, bool) or (isinstance(item, torch.Tensor) and item.dtype == torch.bool):
+                    raise ValueError(f"native_indexed_reader_layers entries must be ints, got {item!r}")
+                try:
+                    idx_int = operator.index(item)
+                except TypeError as exc:
+                    raise ValueError(
+                        f"native_indexed_reader_layers entries must be ints, got {item!r}"
+                    ) from exc
+                indexed_reader_set.add(idx_int)
+            bad_idx = sorted(i for i in indexed_reader_set if i not in config.keep_reader_layers)
+            if bad_idx:
+                raise ValueError(
+                    f"native_indexed_reader_layers {bad_idx} must be a subset of keep_reader_layers {config.keep_reader_layers}"
+                )
+            non_indexed = sorted(
+                i
+                for i in indexed_reader_set
+                if raw_hf_ltypes is None or i >= len(raw_hf_ltypes) or raw_hf_ltypes[i] != "indexed_attention"
+            )
+            if non_indexed:
+                raise ValueError(
+                    f"native_indexed_reader_layers {non_indexed} must target 'indexed_attention' layers in hf_text_config"
+                )
+        if has_native_rec or has_ple or has_indexed or indexed_reader_set:
             if hf_text_config is None:
                 raise ValueError(
                     "BlockExitArkCache requires `hf_text_config` for models with native linear_attention, indexed_attention, or PLE layers"
@@ -702,6 +752,7 @@ class BlockExitArkCache:
                 sliding_window=(sws[i] if sws is not None else None),
                 is_native_recurrent=(ltypes is not None and ltypes[i] == "linear_attention"),
                 is_kept_reader=(i in config.keep_reader_layers),
+                is_native_indexed_reader=(i in indexed_reader_set),
                 use_integral_state=config.layer_uses_integral_state(i),
             )
             for i in range(config.num_hidden_layers)
@@ -1281,9 +1332,11 @@ class BlockExitArkGDNLayer(nn.Module):
             # transformers 5.8.x (`cache_params`) and 5.27+ (`cache`).
             return self.native_recurrent(x, hf_cache)
 
-        if force_routing == "all_kv" and self.native_teacher_attn is not None:
+        if (force_routing == "all_kv" or self.is_kept_reader) and self.native_teacher_attn is not None:
             if teacher_indexed_ctx is None:
-                raise ValueError("native_teacher_attn requires teacher_indexed_ctx for force_routing='all_kv'")
+                raise ValueError(
+                    "native_teacher_attn requires teacher_indexed_ctx when force_routing='all_kv' or is_kept_reader=True"
+                )
             pos_emb, comp_mask = teacher_indexed_ctx
             hf_cache = cache.hf_cache if cache is not None else None
             out, _ = self.native_teacher_attn(
@@ -1714,21 +1767,26 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         x: torch.Tensor,
         *,
         cache: BlockExitArkCache | None = None,
+        layer_idx: int | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None:
         if self._hf_rotary_emb is None or self._hf_text_config is None:
             return None
         B, T = x.shape[0], x.shape[1]
         offset = cache.seq_len if cache is not None else 0
         pos_ids = (torch.arange(T, device=x.device) + offset).view(1, 1, -1).expand(3, B, -1)
-        pos_emb = self._hf_rotary_emb(x, pos_ids)
-        from transformers.models.qwen4_exp.modeling_qwen4_exp import create_compression_mask
+        emb_w = getattr(self.embed_tokens, "weight", None)
+        ref_dtype = emb_w.dtype if isinstance(emb_w, torch.Tensor) and emb_w.is_floating_point() else x.dtype
+        x_ref = x[:, :, :1].to(dtype=ref_dtype)
+        pos_emb = self._hf_rotary_emb(x_ref, pos_ids)
+        from transformers.masking_utils import create_compression_mask
 
         hf_cache = cache.hf_cache if cache is not None else None
         comp_mask = create_compression_mask(
             config=self._hf_text_config,
-            inputs_embeds=x[:, :, :1],
+            inputs_embeds=x_ref,
             attention_mask=None,
             cache=hf_cache,
+            layer_idx=layer_idx,
         )
         return pos_emb, comp_mask
 
@@ -1786,6 +1844,11 @@ class BlockExitArkGDNForCausalLM(nn.Module):
         initial_blocks: int = 8,
     ) -> BlockExitArkCache:
         ref = next(self.parameters())
+        native_indexed_readers = tuple(
+            i
+            for i, blk in enumerate(self.layers)
+            if blk.mixer.is_kept_reader and blk.mixer.native_teacher_attn is not None
+        )
         return BlockExitArkCache(
             self.config,
             batch_size,
@@ -1793,6 +1856,7 @@ class BlockExitArkGDNForCausalLM(nn.Module):
             device=device if device is not None else ref.device,
             initial_blocks=initial_blocks,
             hf_text_config=self._hf_text_config,
+            native_indexed_reader_layers=native_indexed_readers,
         )
 
     def forward(
@@ -1816,7 +1880,25 @@ class BlockExitArkGDNForCausalLM(nn.Module):
                     f"Single-token cached decode requires routing_policy='threshold', got {routing_policy!r}"
                 )
         x = self._embed(input_ids)
-        teacher_ctx = self._teacher_indexed_ctx(x, cache=cache) if force_routing == "all_kv" else None
+        if force_routing == "all_kv":
+            indexed_ref_layer = next(
+                (i for i, blk in enumerate(self.layers) if blk.mixer.native_teacher_attn is not None),
+                None,
+            )
+        else:
+            indexed_ref_layer = next(
+                (
+                    i
+                    for i, blk in enumerate(self.layers)
+                    if blk.mixer.is_kept_reader and blk.mixer.native_teacher_attn is not None
+                ),
+                None,
+            )
+        teacher_ctx = (
+            self._teacher_indexed_ctx(x, cache=cache, layer_idx=indexed_ref_layer)
+            if indexed_ref_layer is not None
+            else None
+        )
         use_ckpt = self.training and self.gradient_checkpointing and cache is None and torch.is_grad_enabled()
         for blk in self.layers:
             rot = self._rotary_for_block(blk)

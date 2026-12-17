@@ -41,17 +41,49 @@ def _copy_linear(dst: nn.Linear, src: nn.Linear) -> None:
             dst.bias.copy_(src.bias.to(dtype=dst.bias.dtype))
 
 
+_UNIT_OFFSET_RMSNORM_NAMES = (
+    "GemmaRMSNorm",
+    "Gemma2RMSNorm",
+    "Gemma3RMSNorm",
+    "Qwen3_5RMSNorm",
+    "Qwen3_5MoeRMSNorm",
+    "Qwen3NextRMSNorm",
+    "Qwen4TextRMSNorm",
+    "Qwen4ExpTextRMSNorm",
+    "Qwen4MoeTextRMSNorm",
+)
+
+
 def _is_unit_offset_rmsnorm(mod: nn.Module) -> bool:
     """Return True for zero-centered RMSNorm layers that compute `norm(x) * (1 + weight)`."""
-    return type(mod).__name__ in (
-        "GemmaRMSNorm",
-        "Gemma2RMSNorm",
-        "Gemma3RMSNorm",
-        "Qwen3_5RMSNorm",
-        "Qwen3_5MoeRMSNorm",
-        "Qwen3NextRMSNorm",
-        "Qwen4ExpTextRMSNorm",
-    )
+    if type(mod).__name__ in _UNIT_OFFSET_RMSNORM_NAMES:
+        return True
+    w = getattr(mod, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.ndim != 1 or w.numel() == 0 or w.is_meta or not w.is_floating_point():
+        return False
+    try:
+        with torch.no_grad():
+            n = w.numel()
+            if n >= 2:
+                signs = torch.where((torch.arange(n, device=w.device) & 1) == 0, 1.0, -1.0)
+            else:
+                signs = torch.ones((1,), device=w.device, dtype=torch.float32)
+            x = signs.to(dtype=w.dtype).unsqueeze(0)
+            y = mod(x).float().reshape(-1)
+            if y.shape != w.shape or not torch.isfinite(y).all():
+                return False
+            y_signed = y * signs
+            wf = w.detach().float()
+            eps = float(getattr(mod, "eps", getattr(mod, "variance_epsilon", 1e-6)))
+            inv_rms = 1.0 / math.sqrt(1.0 + max(eps, 0.0))
+            sel = wf.abs() < 16.0
+            if not bool(sel.any().item()):
+                return False
+            err_plain = (y_signed[sel] - wf[sel] * inv_rms).abs().max().item()
+            err_unit = (y_signed[sel] - (1.0 + wf[sel]) * inv_rms).abs().max().item()
+            return err_unit < 0.25 and err_unit < err_plain * 0.5
+    except Exception:
+        return False
 
 
 def _copy_rmsnorm(dst: nn.Module, src: nn.Module) -> None:
@@ -2353,12 +2385,21 @@ def calibrate_block_exit_thresholds(
                 kept_total += int((cat >= thrs.unsqueeze(-1)).sum().item())
                 cand_total += int(cat.numel())
 
-        # Propagate using this layer's newly calibrated streaming threshold + GDN (or frozen sliding window)!
+        # Propagate using this layer's newly calibrated streaming threshold + GDN (or frozen Reader / sliding window)!
+        need_indexed_ctx = m.is_kept_reader and m.native_teacher_attn is not None
         with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             for idx in range(len(xs_cpu)):
                 x = xs_cpu[idx].to(device)
                 ids = ids_cpu[idx].to(device)
-                x = blk(x, rotary=rot, routing_policy="threshold", force_routing="learned", input_ids=ids)
+                t_ctx = student._teacher_indexed_ctx(x, cache=None) if need_indexed_ctx else None
+                x = blk(
+                    x,
+                    rotary=rot,
+                    routing_policy="threshold",
+                    force_routing="learned",
+                    input_ids=ids,
+                    teacher_indexed_ctx=t_ctx,
+                )
                 xs_cpu[idx] = x.cpu()
 
     return kept_total / max(cand_total, 1)
