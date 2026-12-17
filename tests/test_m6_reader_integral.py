@@ -581,3 +581,366 @@ def test_integral_gdn_cuda_bf16_decode_parity() -> None:
             outs.append(m_small(ids_small[:, pos : pos + 1], cache=cache, routing_policy="threshold", force_routing="learned"))
         dec_logits = torch.cat(outs, dim=1)
         assert (pf_logits.float() - dec_logits.float()).abs().max().item() < 5e-2
+
+
+def test_scripts_v4_and_m6_cli_plumbing_and_resume_validation(tmp_path: Path) -> None:
+    import importlib.util
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    d_spec = importlib.util.spec_from_file_location("distill_side_adapter_v4m6", repo / "scripts" / "distill_side_adapter.py")
+    assert d_spec and d_spec.loader
+    d_mod = importlib.util.module_from_spec(d_spec)
+    d_spec.loader.exec_module(d_mod)
+
+    e_spec = importlib.util.spec_from_file_location("eval_long_context_v4m6", repo / "scripts" / "eval_long_context.py")
+    assert e_spec and e_spec.loader
+    e_mod = importlib.util.module_from_spec(e_spec)
+    e_spec.loader.exec_module(e_mod)
+
+    # 1. eval_long_context._build_eval_conv_kwargs forwards M6 config fields & validates types
+    conv_kw = e_mod._build_eval_conv_kwargs(
+        {
+            "sink_tokens": 4,
+            "local_window": 64,
+            "block_span": 16,
+            "keep_reader_layers": [28, 24, 24],
+            "use_integral_state": True,
+            "integral_layers": [12, 8],
+        }
+    )
+    assert conv_kw["keep_reader_layers"] == (24, 28)
+    assert conv_kw["use_integral_state"] is True
+    assert conv_kw["integral_layers"] == (8, 12)
+    with pytest.raises(ValueError, match="use_integral_state must be bool"):
+        e_mod._build_eval_conv_kwargs({"use_integral_state": "true"})
+    with pytest.raises(ValueError, match="keep_reader_layers entries must be ints"):
+        e_mod._build_eval_conv_kwargs({"keep_reader_layers": [True]})
+
+    # 2. _resolve_sentence_end_ids + mix_boundary_repetitions
+    class _FakeTok:
+        eos_token_id = 99
+
+        def get_vocab(self):
+            return {"hello": 1, ".": 2, "world!": 3, "foo?\u0120": 4, "\u010a": 5, "a.b": 6, "bar\u2581": 7}
+
+    end_ids = d_mod._resolve_sentence_end_ids(_FakeTok())
+    assert end_ids == (2, 3, 4, 5, 99)
+
+    raw_batch = torch.randint(10, 80, (2, 256), dtype=torch.long)
+    raw_batch[:, 20] = 2
+    orig_copy = raw_batch.clone()
+    aug_batches = list(
+        d_mod.mix_boundary_repetitions(iter([raw_batch]), prob=1.0, span_len=32, min_gap=32, sentence_end_ids=end_ids, seed=7)
+    )
+    assert len(aug_batches) == 1
+    assert aug_batches[0].shape == raw_batch.shape
+    assert torch.equal(raw_batch, orig_copy), "mix_boundary_repetitions must not mutate input tensor"
+    assert not torch.equal(aug_batches[0], orig_copy), "prob=1.0 must inject copied spans"
+
+    # 3. _validate_resume_state checks M6 architecture compatibility & V4 settings
+    base_state = {
+        "teacher_model": "Qwen/Qwen3-4B",
+        "seq_len": 1024,
+        "stage3_seq_len": 4096,
+        "niah_mix_prob": 0.15,
+        "kv_budget": 0.10,
+        "batch_size": 1,
+        "grad_accum": 4,
+    }
+    base_kw = dict(
+        model_id="Qwen/Qwen3-4B",
+        seq_len=1024,
+        stage3_seq_len=4096,
+        niah_mix_prob=0.15,
+        kv_budget=0.10,
+        batch_size=1,
+        grad_accum=4,
+    )
+    # Legacy checkpoint without keep_reader_layers cannot resume with --keep-reader-layers 24 28
+    with pytest.raises(ValueError, match="Resume keep_reader_layers mismatch"):
+        d_mod._validate_resume_state(base_state, keep_reader_layers=[24, 28], **base_kw)
+    with pytest.raises(ValueError, match="Resume use_integral_state mismatch"):
+        d_mod._validate_resume_state(base_state, use_integral_state=True, **base_kw)
+    # Matching M6 + V4 state validates cleanly (order/duplicates normalized)
+    v4_state = {
+        **base_state,
+        "teacher_tlce": True,
+        "tlce_threshold": 1.0,
+        "tlce_max_weight": 5.0,
+        "repeat_mix_prob": 0.10,
+        "stage1_repeat_mix_prob": 0.10,
+        "repeat_span_len": 64,
+        "keep_reader_layers": [24, 28],
+        "use_integral_state": False,
+        "integral_layers": [],
+    }
+    d_mod._validate_resume_state(
+        v4_state,
+        teacher_tlce=True,
+        tlce_threshold=1.0,
+        tlce_max_weight=5.0,
+        repeat_mix_prob=0.10,
+        stage1_repeat_mix_prob=0.10,
+        repeat_span_len=64,
+        keep_reader_layers=[28, 24],
+        use_integral_state=False,
+        integral_layers=[],
+        adapter_config={"keep_reader_layers": [24, 28], "use_integral_state": False, "integral_layers": []},
+        **base_kw,
+    )
+    with pytest.raises(ValueError, match="Resume adapter_config keep_reader_layers mismatch"):
+        d_mod._validate_resume_state(
+            v4_state,
+            keep_reader_layers=[24, 28],
+            adapter_config={"keep_reader_layers": [24]},
+            **base_kw,
+        )
+
+    # 4. CLI fail-fast validation via subprocess (no model download)
+    script = str(repo / "scripts" / "distill_side_adapter.py")
+    bad_invocations = [
+        (["--model", "dummy/m", "--integral-layers", "1"], "--integral-layers requires --use-integral-state"),
+        (
+            ["--model", "dummy/m", "--keep-reader-layers", "2", "--use-integral-state", "--integral-layers", "2"],
+            "cannot overlap --keep-reader-layers",
+        ),
+        (["--model", "dummy/m", "--unfreeze-moe-routers"], "--unfreeze-moe-routers requires --stage3b-steps > 0"),
+        (
+            ["--model", "dummy/m", "--stage3b-steps", "3", "--stage3b-kl-weight", "0", "--stage3b-ce-weight", "0"],
+            "--stage3b-steps > 0 requires --stage3b-kl-weight > 0 or --stage3b-ce-weight > 0",
+        ),
+        (["--model", "dummy/m", "--tlce-max-weight", "0.5"], "--tlce-max-weight must be finite and >= 1.0"),
+    ]
+    for extra_args, expected_err in bad_invocations:
+        proc = subprocess.run(
+            [sys.executable, script, "--out-dir", str(tmp_path / "bad"), *extra_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"expected failure for {extra_args}"
+        assert expected_err in proc.stderr, f"expected {expected_err!r} in stderr, got: {proc.stderr}"
+
+    # 5. S2: _validate_resume_state rejects shrinking completed steps or shifting earlier boundaries
+    mid_s3b_state = {**v4_state, "stage": "stage3b", "stage1_step": 10, "stage3_step": 6, "stage3b_step": 3}
+    with pytest.raises(ValueError, match="cannot shrink --stage3b-steps=0 below completed stage3b_step=3"):
+        d_mod._validate_resume_state(mid_s3b_state, stage1_steps=10, stage3_steps=6, stage3b_steps=0, **base_kw)
+    with pytest.raises(ValueError, match="cannot change --stage3-steps=8 after Stage 3b started"):
+        d_mod._validate_resume_state(mid_s3b_state, stage1_steps=10, stage3_steps=8, stage3b_steps=5, **base_kw)
+    with pytest.raises(ValueError, match="cannot change --stage1-steps=12 after later stages started"):
+        d_mod._validate_resume_state(mid_s3b_state, stage1_steps=12, stage3_steps=6, stage3b_steps=5, **base_kw)
+    # Valid resume extending active stage3b succeeds
+    d_mod._validate_resume_state(mid_s3b_state, stage1_steps=10, stage3_steps=6, stage3b_steps=5, **base_kw)
+    # Valid resume extending active stage3 when stage3b hasn't started
+    mid_s3_state = {**v4_state, "stage": "stage3", "stage1_step": 10, "stage3_step": 6, "stage3b_step": 0}
+    d_mod._validate_resume_state(mid_s3_state, stage1_steps=10, stage3_steps=8, stage3b_steps=4, **base_kw)
+    with pytest.raises(ValueError, match="cannot shrink --stage3-steps=4 below completed stage3_step=6"):
+        d_mod._validate_resume_state(mid_s3_state, stage1_steps=10, stage3_steps=4, stage3b_steps=0, **base_kw)
+
+    # 6. S6: mix_boundary_repetitions start_batch yields bit-exact resumed batches
+    raw_seq = [torch.randint(10, 80, (1, 256), dtype=torch.long) for _ in range(8)]
+    for t in raw_seq:
+        t[:, 20] = 2
+    cont = list(
+        d_mod.mix_boundary_repetitions(
+            iter(raw_seq), prob=0.5, span_len=32, min_gap=32, sentence_end_ids=end_ids, seed=353, start_batch=0
+        )
+    )
+    resumed = list(
+        d_mod.mix_boundary_repetitions(
+            iter(raw_seq[5:]), prob=0.5, span_len=32, min_gap=32, sentence_end_ids=end_ids, seed=353, start_batch=5
+        )
+    )
+    assert len(resumed) == 3
+    for a, b in zip(cont[5:], resumed):
+        assert torch.equal(a, b), "resumed repetition stream must match continuous stream bit-for-bit"
+
+
+def test_scripts_moe_router_resume_and_eval_teacher_parity_s1_s3_s4(tmp_path: Path) -> None:
+    import importlib.util
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    from ark_gdn.distill import (
+        _with_frozen_router_snapshot,
+        convert_hf_to_block_exit_adapter,
+        find_bf16_moe_router_params,
+        stage3b_kl_anchored_sft,
+    )
+
+    repo = Path(__file__).resolve().parents[1]
+    e_spec = importlib.util.spec_from_file_location("eval_long_context_moe", repo / "scripts" / "eval_long_context.py")
+    assert e_spec and e_spec.loader
+    e_mod = importlib.util.module_from_spec(e_spec)
+    e_spec.loader.exec_module(e_mod)
+
+    torch.manual_seed(17)
+    hf_cfg = Qwen3MoeConfig(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        max_position_embeddings=512,
+    )
+    hf_orig = Qwen3MoeForCausalLM(hf_cfg).eval()
+    orig_sd = {k: v.detach().clone() for k, v in hf_orig.state_dict().items()}
+
+    # Train Stage 3b with unfreeze_moe_routers=True and export sidecar
+    student_1 = convert_hf_to_block_exit_adapter(
+        hf_orig, sink_tokens=2, local_window=8, block_span=4, gdn_q_lora_rank=8, gdn_k_lora_rank=8, gdn_v_lora_rank=8
+    )
+    sample = torch.randint(0, 256, (1, 24), dtype=torch.long)
+    with torch.no_grad():
+        teacher_logits_full = student_1(sample, force_routing="all_kv").detach().clone()
+        teacher_logits_loc = student_1(sample, force_routing="window_only").detach().clone()
+
+    stage3b_kl_anchored_sft(
+        student_1,
+        [sample],
+        lr=5e-2,
+        max_steps=2,
+        grad_accum=1,
+        kl_weight=1.0,
+        ce_weight=1.0,
+        unfreeze_moe_routers=True,
+        teacher_tlce=True,
+        tlce_threshold=0.0,
+        tlce_max_weight=5.0,
+    )
+    # Amplify router delta so parity & teacher drift are unmistakable
+    with torch.no_grad():
+        for _, p in find_bf16_moe_router_params(student_1):
+            p.add_(0.75)
+    ad_dir = tmp_path / "moe_ad"
+    export_side_adapter(student_1, ad_dir, weight_dtype=torch.float32, base_model_id="tiny/qwen3-moe")
+    assert (ad_dir / "moe_routers.safetensors").is_file()
+
+    # S1: Fresh resume snapshots original routers BEFORE load_side_adapter
+    hf_res = Qwen3MoeForCausalLM(hf_cfg).eval()
+    hf_res.load_state_dict(orig_sd)
+    student_2 = convert_hf_to_block_exit_adapter(
+        hf_res, sink_tokens=2, local_window=8, block_span=4, gdn_q_lora_rank=8, gdn_k_lora_rank=8, gdn_v_lora_rank=8
+    )
+    orig_pairs = [(p, p.detach().clone()) for _, p in find_bf16_moe_router_params(student_2)]
+    orig_map = {n: p.detach().clone() for n, p in find_bf16_moe_router_params(student_2)}
+    load_side_adapter(student_2, ad_dir)
+
+    with torch.no_grad():
+        drifted_all_kv = student_2(sample, force_routing="all_kv")
+        assert (drifted_all_kv - teacher_logits_full).abs().max().item() > 1e-2, "loaded routers must visibly shift all_kv"
+        with _with_frozen_router_snapshot(orig_pairs):
+            restored_all_kv = student_2(sample, force_routing="all_kv")
+            restored_loc = student_2(sample, force_routing="window_only")
+        assert (restored_all_kv - teacher_logits_full).abs().max().item() < 1e-5
+        assert (restored_loc - teacher_logits_loc).abs().max().item() < 1e-5
+
+    # Verify Stage 3b resume with orig_moe_router_state anchors teacher KL/TLCE to original routers
+    # while leaving resumed trained routers intact for student forwards (and rejecting bad keys)
+    with pytest.raises(ValueError, match="orig_moe_router_state keys mismatch"):
+        stage3b_kl_anchored_sft(
+            student_2,
+            [sample],
+            max_steps=1,
+            grad_accum=1,
+            unfreeze_moe_routers=True,
+            orig_moe_router_state={"bogus": torch.zeros(1)},
+        )
+    seen_teacher_diffs: list[float] = []
+    orig_fwd = student_2.forward
+
+    def _spy_fwd(input_ids, *args, **kwargs):
+        out = orig_fwd(input_ids, *args, **kwargs)
+        if kwargs.get("force_routing") == "all_kv":
+            seen_teacher_diffs.append(float((out.detach() - teacher_logits_full).abs().max().item()))
+        elif kwargs.get("force_routing") == "window_only":
+            seen_teacher_diffs.append(float((out.detach() - teacher_logits_loc).abs().max().item()))
+        return out
+
+    student_2.forward = _spy_fwd  # type: ignore[method-assign]
+    try:
+        stage3b_kl_anchored_sft(
+            student_2,
+            [sample],
+            lr=1e-3,
+            max_steps=1,
+            grad_accum=1,
+            kl_weight=1.0,
+            ce_weight=0.5,
+            unfreeze_moe_routers=True,
+            orig_moe_router_state=orig_map,
+            teacher_tlce=True,
+            tlce_threshold=0.0,
+        )
+    finally:
+        student_2.forward = orig_fwd  # type: ignore[method-assign]
+    assert len(seen_teacher_diffs) >= 2 and max(seen_teacher_diffs) < 1e-5
+
+    # S3 & S4: eval_long_context._run_generate & evaluate_student restore original routers for teacher_all_kv
+    # and report true cache.memory_stats() total_cache_frac instead of hardcoded 1.0
+    prompt_ids = sample[0, :20].tolist()
+    with torch.no_grad():
+        with _with_frozen_router_snapshot(orig_pairs):
+            expected_t_ids, _, expected_t_tot = e_mod._run_generate(
+                student_2, prompt_ids, 4, torch.device("cpu"), force_routing="all_kv"
+            )
+            # Independently compute memory_stats ratio for the exact prompt + 4 tokens
+            inp_t = torch.tensor([prompt_ids], dtype=torch.long)
+            _, ref_cache = student_2.generate(inp_t, max_new_tokens=4, temperature=0.0, force_routing="all_kv")
+            st_ref = ref_cache.memory_stats()
+            ref_ratio = st_ref["total_allocated_mib"] / st_ref["dense_kv_mib"]
+    assert abs(expected_t_tot - ref_ratio) < 1e-6, "S4: teacher total_cache_frac must come from memory_stats()"
+    assert abs(expected_t_tot - 1.0) > 1e-2, "S4: tiny prompt should expose allocated != 1.0 ratio"
+
+    class _MiniTok:
+        bos_token_id = 1
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return [((ord(c) * 7 + i) % 240) + 10 for i, c in enumerate(text[:12])]
+
+        def decode(self, ids):
+            return "".join(chr(65 + (i % 26)) for i in ids)
+
+    # Confirm evaluate_student uses original routers during teacher_all_kv and trained routers during learned arm
+    trained_r0 = find_bf16_moe_router_params(student_2)[0][1].detach().clone()
+    orig_r0 = orig_pairs[0][1].detach().clone()
+    assert not torch.equal(trained_r0, orig_r0)
+    seen_arm_routers: dict[str, bool] = {}
+    orig_eval_sniah = e_mod.eval_single_niah
+
+    def _spy_sniah(model, tok, filler, ctx_len, device, *, force_routing):
+        cur_r0 = find_bf16_moe_router_params(model)[0][1].detach()
+        seen_arm_routers[force_routing] = bool(torch.equal(cur_r0, orig_r0))
+        pred, kvf, totf = e_mod._run_generate(model, prompt_ids, 2, device, force_routing=force_routing)
+        return {"hits": 0, "total": 1, "avg_global_kv": round(kvf, 4), "avg_total_cache_frac": round(totf, 4), "misses": []}
+
+    e_mod.eval_single_niah = _spy_sniah  # type: ignore[assignment]
+    try:
+        rep = e_mod.evaluate_student(
+            student_2,
+            _MiniTok(),
+            list(range(10, 200)),
+            torch.device("cpu"),
+            niah_lengths=[32],
+            ruler_lengths=[],
+            threshold_scales=[1.0],
+            include_teacher=True,
+            orig_moe_routers=orig_pairs,
+        )
+    finally:
+        e_mod.eval_single_niah = orig_eval_sniah  # type: ignore[assignment]
+
+    assert seen_arm_routers["all_kv"] is True, "S3: teacher_all_kv must run with original teacher routers"
+    assert seen_arm_routers["learned"] is False, "S3: learned arm must run with co-adapted routers"
+    assert torch.equal(find_bf16_moe_router_params(student_2)[0][1].detach(), trained_r0)
+    assert rep["arms"]["teacher_all_kv"]["single_niah"]["32"]["avg_total_cache_frac"] != 1.0
+
+

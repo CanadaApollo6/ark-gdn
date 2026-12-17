@@ -33,12 +33,16 @@ import torch
 import torch.nn.functional as F
 
 from ark_gdn.distill import (
+    _with_frozen_router_snapshot,
     calibrate_block_exit_thresholds,
     convert_hf_to_block_exit_adapter,
     export_side_adapter,
+    find_bf16_moe_router_params,
+    inject_mixed_boundary_repetitions,
     load_side_adapter,
     stage1_block_exit_transfer,
     stage3_block_exit_kl_recovery,
+    stage3b_kl_anchored_sft,
 )
 
 
@@ -311,6 +315,85 @@ def mix_synthetic_retrieval(
         yield out
 
 
+def _resolve_sentence_end_ids(tokenizer) -> tuple[int, ...]:
+    """Collect token IDs ending a sentence or line for mixed-boundary repetition injection."""
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        vocab = get_vocab()
+        if isinstance(vocab, dict) and vocab:
+            end_ids: set[int] = set()
+            for piece, tid in vocab.items():
+                if isinstance(tid, bool) or not isinstance(tid, int) or not isinstance(piece, str) or not piece:
+                    continue
+                if piece.endswith((".", "!", "?", "\n", "\u010a")):
+                    end_ids.add(tid)
+                else:
+                    stripped = piece.rstrip(" \t\u0120\u2581")
+                    if stripped and stripped[-1] in ".!?":
+                        end_ids.add(tid)
+            eos = getattr(tokenizer, "eos_token_id", None)
+            if isinstance(eos, int) and not isinstance(eos, bool):
+                end_ids.add(eos)
+            return tuple(sorted(end_ids))
+    end_ids_fb: set[int] = set()
+    for ch in (".", "!", "?", "\n"):
+        try:
+            ids = tokenizer.encode(ch, add_special_tokens=False)
+            if len(ids) == 1:
+                end_ids_fb.add(int(ids[0]))
+        except Exception:
+            pass
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, int) and not isinstance(eos, bool):
+        end_ids_fb.add(eos)
+    return tuple(sorted(end_ids_fb))
+
+
+def mix_boundary_repetitions(
+    batches: Iterator[torch.Tensor],
+    prob: float,
+    *,
+    span_len: int = 64,
+    min_gap: int = 64,
+    sentence_end_ids: tuple[int, ...] = (),
+    seed: int = 5678,
+    start_batch: int = 0,
+) -> Iterator[torch.Tensor]:
+    """Wrap a token-batch stream with deterministic per-microbatch `inject_mixed_boundary_repetitions`."""
+    if prob <= 0.0:
+        yield from batches
+        return
+    if start_batch < 0:
+        raise ValueError(f"start_batch must be >= 0, got {start_batch}")
+    base_seed = int(seed)
+    gen = torch.Generator(device="cpu")
+    for offset, batch in enumerate(batches):
+        batch_idx = start_batch + offset
+        gen.manual_seed((base_seed * 1_000_003 + batch_idx) & 0x7FFF_FFFF_FFFF_FFFF)
+        aug, _ = inject_mixed_boundary_repetitions(
+            batch,
+            ratio=prob,
+            span_len=span_len,
+            min_gap=min_gap,
+            sentence_end_ids=sentence_end_ids,
+            generator=gen,
+        )
+        yield aug
+
+
+def _norm_layer_indices(raw: object, field_name: str) -> list[int]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValueError(f"{field_name} must be a list of non-negative ints, got {raw!r}")
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError(f"{field_name} entries must be non-negative ints, got {raw!r}")
+        out.append(item)
+    return sorted(set(out))
+
+
 def _validate_resume_state(
     saved: dict,
     *,
@@ -333,6 +416,21 @@ def _validate_resume_state(
     peft_lora: str | None = None,
     peft_lora_sha256: str | None = None,
     peft_lora_revision: str | None = None,
+    teacher_tlce: bool | None = None,
+    tlce_threshold: float | None = None,
+    tlce_max_weight: float | None = None,
+    repeat_mix_prob: float | None = None,
+    stage1_repeat_mix_prob: float | None = None,
+    repeat_span_len: int | None = None,
+    stage3b_kl_weight: float | None = None,
+    stage3b_ce_weight: float | None = None,
+    unfreeze_moe_routers: bool | None = None,
+    keep_reader_layers: list[int] | tuple[int, ...] | None = None,
+    use_integral_state: bool | None = None,
+    integral_layers: list[int] | tuple[int, ...] | None = None,
+    stage1_steps: int | None = None,
+    stage3_steps: int | None = None,
+    stage3b_steps: int | None = None,
     adapter_config: dict | None = None,
     legacy_report: dict | None = None,
 ) -> None:
@@ -363,6 +461,32 @@ def _validate_resume_state(
         checks.append(("moe_int4", bool(moe_int4)))
     if ple_int8 is not None:
         checks.append(("ple_int8", bool(ple_int8)))
+    if teacher_tlce is not None:
+        checks.append(("teacher_tlce", bool(teacher_tlce)))
+    if tlce_threshold is not None:
+        checks.append(("tlce_threshold", float(tlce_threshold)))
+    if tlce_max_weight is not None:
+        checks.append(("tlce_max_weight", float(tlce_max_weight)))
+    if repeat_mix_prob is not None:
+        checks.append(("repeat_mix_prob", float(repeat_mix_prob)))
+    if stage1_repeat_mix_prob is not None:
+        checks.append(("stage1_repeat_mix_prob", float(stage1_repeat_mix_prob)))
+    if repeat_span_len is not None:
+        checks.append(("repeat_span_len", int(repeat_span_len)))
+    if stage3b_kl_weight is not None:
+        checks.append(("stage3b_kl_weight", float(stage3b_kl_weight)))
+    if stage3b_ce_weight is not None:
+        checks.append(("stage3b_ce_weight", float(stage3b_ce_weight)))
+    if unfreeze_moe_routers is not None:
+        checks.append(("unfreeze_moe_routers", bool(unfreeze_moe_routers)))
+    norm_readers = _norm_layer_indices(keep_reader_layers, "keep_reader_layers") if keep_reader_layers is not None else None
+    norm_integral = _norm_layer_indices(integral_layers, "integral_layers") if integral_layers is not None else None
+    if norm_readers is not None:
+        checks.append(("keep_reader_layers", norm_readers))
+    if use_integral_state is not None:
+        checks.append(("use_integral_state", bool(use_integral_state)))
+    if norm_integral is not None:
+        checks.append(("integral_layers", norm_integral))
     if "peft_lora" in saved or peft_lora is not None:
         prev_lora = saved.get("peft_lora", None)
         if prev_lora != peft_lora:
@@ -411,6 +535,29 @@ def _validate_resume_state(
                 f"Resume adapter_config peft_lora_revision mismatch: adapter_config.json has {ad_rev!r}, "
                 f"got {peft_lora_revision!r}. Checkpoint files are out of sync."
             )
+        if norm_readers is not None:
+            ad_readers = _norm_layer_indices(adapter_config.get("keep_reader_layers", []), "adapter_config.keep_reader_layers")
+            if ad_readers != norm_readers:
+                raise ValueError(
+                    f"Resume adapter_config keep_reader_layers mismatch: adapter_config.json has {ad_readers!r}, "
+                    f"got {norm_readers!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
+        if use_integral_state is not None:
+            ad_use_int = adapter_config.get("use_integral_state", False)
+            if not isinstance(ad_use_int, bool):
+                raise ValueError(f"Resume adapter_config use_integral_state must be bool, got {ad_use_int!r}")
+            if ad_use_int != bool(use_integral_state):
+                raise ValueError(
+                    f"Resume adapter_config use_integral_state mismatch: adapter_config.json has {ad_use_int!r}, "
+                    f"got {bool(use_integral_state)!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
+        if norm_integral is not None:
+            ad_int_layers = _norm_layer_indices(adapter_config.get("integral_layers", []), "adapter_config.integral_layers")
+            if ad_int_layers != norm_integral:
+                raise ValueError(
+                    f"Resume adapter_config integral_layers mismatch: adapter_config.json has {ad_int_layers!r}, "
+                    f"got {norm_integral!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
     report_matches = (
         legacy_report is not None
         and saved.get("stage") == "done"
@@ -433,10 +580,18 @@ def _validate_resume_state(
                 prev_val = bool(legacy_report[key])
             elif key == "ple_int8":
                 prev_val = False
+            elif key in ("keep_reader_layers", "integral_layers"):
+                prev_val = []
+            elif key == "use_integral_state":
+                prev_val = False
             else:
                 continue
         else:
-            prev_val = saved[key]
+            prev_val = (
+                _norm_layer_indices(saved[key], f"saved.{key}")
+                if key in ("keep_reader_layers", "integral_layers")
+                else saved[key]
+            )
         mismatch = (
             abs(float(prev_val) - float(cur_val)) > 1e-6
             if isinstance(cur_val, float)
@@ -447,6 +602,35 @@ def _validate_resume_state(
                 f"Resume {key} mismatch: checkpoint has {prev_val!r}, got {cur_val!r}. "
                 f"Use a new --out-dir or omit --resume when changing training settings."
             )
+    prev_s1 = int(saved.get("stage1_step", 0))
+    prev_s3 = int(saved.get("stage3_step", 0))
+    prev_s3b = int(saved.get("stage3b_step", 0))
+    if prev_s1 < 0 or prev_s3 < 0 or prev_s3b < 0:
+        raise ValueError(
+            f"Resume train_state.json has negative step counts: stage1={prev_s1}, stage3={prev_s3}, stage3b={prev_s3b}."
+        )
+    if stage1_steps is not None:
+        if stage1_steps < prev_s1:
+            raise ValueError(
+                f"Resume stage1_steps mismatch: cannot shrink --stage1-steps={stage1_steps} below completed stage1_step={prev_s1}."
+            )
+        if (prev_s3 > 0 or prev_s3b > 0) and stage1_steps != prev_s1:
+            raise ValueError(
+                f"Resume stage1_steps mismatch: cannot change --stage1-steps={stage1_steps} after later stages started at stage1_step={prev_s1}."
+            )
+    if stage3_steps is not None:
+        if stage3_steps < prev_s3:
+            raise ValueError(
+                f"Resume stage3_steps mismatch: cannot shrink --stage3-steps={stage3_steps} below completed stage3_step={prev_s3}."
+            )
+        if prev_s3b > 0 and stage3_steps != prev_s3:
+            raise ValueError(
+                f"Resume stage3_steps mismatch: cannot change --stage3-steps={stage3_steps} after Stage 3b started at stage3_step={prev_s3}."
+            )
+    if stage3b_steps is not None and stage3b_steps < prev_s3b:
+        raise ValueError(
+            f"Resume stage3b_steps mismatch: cannot shrink --stage3b-steps={stage3b_steps} below completed stage3b_step={prev_s3b}."
+        )
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -667,6 +851,22 @@ def main() -> None:
     p.add_argument("--stage3-steps", type=int, default=80)
     p.add_argument("--stage1-lr", type=float, default=4e-3)
     p.add_argument("--stage3-lr", type=float, default=1.5e-3)
+    p.add_argument("--teacher-tlce", action="store_true", help="Enable Teacher-TLCE (arXiv:2611.32969) per-token KL weighting in Stage 3 / 3b")
+    p.add_argument("--tlce-threshold", type=float, default=1.0, help="Teacher-TLCE min full-vs-local log-prob gain Delta_i to upweight (default: 1.0)")
+    p.add_argument("--tlce-max-weight", type=float, default=5.0, help="Teacher-TLCE max per-token KL weight clamp (default: 5.0)")
+    p.add_argument("--repeat-mix-prob", type=float, default=0.0, help="Mixed-boundary span repetition ratio [0, 1] for Stage 3 / 3b (arXiv:2611.32969; V4 recommends 0.10)")
+    p.add_argument("--stage1-repeat-mix-prob", type=float, default=None, help="Optional Stage 1 mixed-boundary repetition ratio override (defaults to --repeat-mix-prob)")
+    p.add_argument("--repeat-span-len", type=int, default=64, help="Token span length for mixed-boundary repetition injection (default: 64)")
+    p.add_argument("--stage3b-steps", type=int, default=0, help="Optional Stage 3b KL-anchored SFT steps (arXiv:2612.10105; 0 disables)")
+    p.add_argument("--stage3b-lr", type=float, default=5e-4, help="Stage 3b learning rate (default: 5e-4)")
+    p.add_argument("--stage3b-moe-router-lr", type=float, default=None, help="Optional separate LR for co-adapted BF16 MoE routers in Stage 3b")
+    p.add_argument("--stage3b-kl-weight", type=float, default=1.0, help="Stage 3b teacher KL anchor weight (default: 1.0)")
+    p.add_argument("--stage3b-ce-weight", type=float, default=1.0, help="Stage 3b causal CE weight (default: 1.0)")
+    p.add_argument("--unfreeze-moe-routers", action="store_true", help="In Stage 3b, also co-adapt unquantized BF16/FP32 MoE router gates (saved to moe_routers.safetensors)")
+    p.add_argument("--sadl-diag-every", type=int, default=0, help="Log SADL spectral capacity diagnostics every N steps (arXiv:2611.21596; 0 disables)")
+    p.add_argument("--keep-reader-layers", nargs="*", type=int, default=[], help="Global full-attention layer indices to keep as unadapted full-softmax Readers (arXiv:2611.01909)")
+    p.add_argument("--use-integral-state", action="store_true", help="Enable dual-timescale Integral DeltaNet state on adapted layers (or --integral-layers subset)")
+    p.add_argument("--integral-layers", nargs="*", type=int, default=[], help="Optional subset of adapted layer indices using Integral DeltaNet (requires --use-integral-state)")
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--log-every", type=int, default=20, help="Print live step progress every N steps (0 disables)")
     p.add_argument("--save-every", type=int, default=50, help="Atomically checkpoint side-adapter + train_state.json every N steps (0 disables)")
@@ -687,6 +887,41 @@ def main() -> None:
         raise ValueError(f"--niah-max-needles must be >= 1, got {args.niah_max_needles}")
     if not (0.0 <= args.niah_chain_prob <= 1.0):
         raise ValueError(f"--niah-chain-prob must be in [0, 1], got {args.niah_chain_prob}")
+    if not math.isfinite(args.tlce_threshold) or args.tlce_threshold < 0.0:
+        raise ValueError(f"--tlce-threshold must be finite and >= 0, got {args.tlce_threshold}")
+    if not math.isfinite(args.tlce_max_weight) or args.tlce_max_weight < 1.0:
+        raise ValueError(f"--tlce-max-weight must be finite and >= 1.0, got {args.tlce_max_weight}")
+    if not math.isfinite(args.repeat_mix_prob) or not (0.0 <= args.repeat_mix_prob <= 1.0):
+        raise ValueError(f"--repeat-mix-prob must be in [0, 1], got {args.repeat_mix_prob}")
+    s1_repeat_mix_prob = args.repeat_mix_prob if args.stage1_repeat_mix_prob is None else args.stage1_repeat_mix_prob
+    if not math.isfinite(s1_repeat_mix_prob) or not (0.0 <= s1_repeat_mix_prob <= 1.0):
+        raise ValueError(f"--stage1-repeat-mix-prob must be in [0, 1], got {s1_repeat_mix_prob}")
+    if args.repeat_span_len < 1:
+        raise ValueError(f"--repeat-span-len must be >= 1, got {args.repeat_span_len}")
+    if args.stage3b_steps < 0:
+        raise ValueError(f"--stage3b-steps must be >= 0, got {args.stage3b_steps}")
+    if not math.isfinite(args.stage3b_lr) or args.stage3b_lr <= 0.0:
+        raise ValueError(f"--stage3b-lr must be finite and > 0, got {args.stage3b_lr}")
+    if args.stage3b_moe_router_lr is not None and (not math.isfinite(args.stage3b_moe_router_lr) or args.stage3b_moe_router_lr <= 0.0):
+        raise ValueError(f"--stage3b-moe-router-lr must be finite and > 0, got {args.stage3b_moe_router_lr}")
+    if not math.isfinite(args.stage3b_kl_weight) or args.stage3b_kl_weight < 0.0:
+        raise ValueError(f"--stage3b-kl-weight must be finite and >= 0, got {args.stage3b_kl_weight}")
+    if not math.isfinite(args.stage3b_ce_weight) or args.stage3b_ce_weight < 0.0:
+        raise ValueError(f"--stage3b-ce-weight must be finite and >= 0, got {args.stage3b_ce_weight}")
+    if args.stage3b_steps > 0 and args.stage3b_kl_weight == 0.0 and args.stage3b_ce_weight == 0.0:
+        raise ValueError("--stage3b-steps > 0 requires --stage3b-kl-weight > 0 or --stage3b-ce-weight > 0")
+    if args.unfreeze_moe_routers and args.stage3b_steps == 0:
+        raise ValueError("--unfreeze-moe-routers requires --stage3b-steps > 0")
+    if args.sadl_diag_every < 0:
+        raise ValueError(f"--sadl-diag-every must be >= 0, got {args.sadl_diag_every}")
+    keep_reader_layers = _norm_layer_indices(args.keep_reader_layers, "--keep-reader-layers")
+    integral_layers = _norm_layer_indices(args.integral_layers, "--integral-layers")
+    if integral_layers and not args.use_integral_state:
+        raise ValueError("--integral-layers requires --use-integral-state")
+    if set(keep_reader_layers) & set(integral_layers):
+        raise ValueError(
+            f"--integral-layers {integral_layers} cannot overlap --keep-reader-layers {keep_reader_layers}"
+        )
     router_sem_scale = (
         args.router_sem_scale
         if args.router_sem_scale is not None
@@ -735,6 +970,7 @@ def main() -> None:
 
     s1_start = 0
     s3_start = 0
+    s3b_start = 0
     saved_resume: dict | None = None
     ad_cfg_resume: dict | None = None
     legacy_report: dict | None = None
@@ -780,6 +1016,21 @@ def main() -> None:
                 moe_int4=args.moe_int4,
                 ple_int8=args.ple_int8,
                 peft_lora=None,
+                teacher_tlce=args.teacher_tlce,
+                tlce_threshold=args.tlce_threshold,
+                tlce_max_weight=args.tlce_max_weight,
+                repeat_mix_prob=args.repeat_mix_prob,
+                stage1_repeat_mix_prob=s1_repeat_mix_prob,
+                repeat_span_len=args.repeat_span_len,
+                stage3b_kl_weight=args.stage3b_kl_weight,
+                stage3b_ce_weight=args.stage3b_ce_weight,
+                unfreeze_moe_routers=args.unfreeze_moe_routers,
+                keep_reader_layers=keep_reader_layers,
+                use_integral_state=args.use_integral_state,
+                integral_layers=integral_layers,
+                stage1_steps=args.stage1_steps,
+                stage3_steps=args.stage3_steps,
+                stage3b_steps=args.stage3b_steps,
                 adapter_config=ad_cfg_resume,
                 legacy_report=legacy_report,
             )
@@ -833,11 +1084,27 @@ def main() -> None:
             peft_lora=peft_lora,
             peft_lora_sha256=peft_lora_sha256,
             peft_lora_revision=peft_lora_revision,
+            teacher_tlce=args.teacher_tlce,
+            tlce_threshold=args.tlce_threshold,
+            tlce_max_weight=args.tlce_max_weight,
+            repeat_mix_prob=args.repeat_mix_prob,
+            stage1_repeat_mix_prob=s1_repeat_mix_prob,
+            repeat_span_len=args.repeat_span_len,
+            stage3b_kl_weight=args.stage3b_kl_weight,
+            stage3b_ce_weight=args.stage3b_ce_weight,
+            unfreeze_moe_routers=args.unfreeze_moe_routers,
+            keep_reader_layers=keep_reader_layers,
+            use_integral_state=args.use_integral_state,
+            integral_layers=integral_layers,
+            stage1_steps=args.stage1_steps,
+            stage3_steps=args.stage3_steps,
+            stage3b_steps=args.stage3b_steps,
             adapter_config=ad_cfg_resume,
             legacy_report=legacy_report,
         )
-        s1_start = min(int(saved_resume.get("stage1_step", 0)), args.stage1_steps)
-        s3_start = min(int(saved_resume.get("stage3_step", 0)), args.stage3_steps)
+        s1_start = int(saved_resume.get("stage1_step", 0))
+        s3_start = int(saved_resume.get("stage3_step", 0))
+        s3b_start = int(saved_resume.get("stage3b_step", 0))
 
     q_tag = "4-bit NF4 -> " if args.load_in_4bit else ("MoE INT4-gs32 -> " if args.moe_int4 else "")
     lora_tag = f" + LoRA {peft_lora}" if peft_lora else ""
@@ -884,9 +1151,17 @@ def main() -> None:
             if not tr_chunks_s3:
                 raise ValueError(f"No Stage 3 chunks built from --local-train-glob at stage3_seq_len={s3_seq_len}")
             stream_s3: Iterator[torch.Tensor] = cycle_chunks(tr_chunks_s3, args.batch_size, start_batch=s3_start * args.grad_accum)
+            stream_s3b: Iterator[torch.Tensor] = cycle_chunks(
+                tr_chunks_s3, args.batch_size, start_batch=(args.stage3_steps + s3b_start) * args.grad_accum
+            )
             cal_pool = tr_chunks_s3 if len(tr_chunks_s3) >= 4 else tr_chunks_s1
         else:
             stream_s3 = cycle_chunks(tr_chunks_s1, args.batch_size, start_batch=args.stage1_steps + s3_start * args.grad_accum)
+            stream_s3b = cycle_chunks(
+                tr_chunks_s1,
+                args.batch_size,
+                start_batch=args.stage1_steps + (args.stage3_steps + s3b_start) * args.grad_accum,
+            )
             cal_pool = tr_chunks_s1
         ev1_chunks = make_local_chunks(tok, args.local_eval_files, set(), args.seq_len, shuffle=False)
         eval_1k = [torch.tensor([c], dtype=torch.long) for c in ev1_chunks[: args.eval_batches]]
@@ -908,12 +1183,49 @@ def main() -> None:
         if s1_skip_toks > 0:
             deque(itertools.islice(hf_tok_iter, s1_skip_toks), maxlen=0)
         s3_skip_toks = s3_start * args.grad_accum * args.batch_size * s3_body
+        s3b_skip_toks = (
+            (s3_start + s3b_start) if s3_start >= args.stage3_steps else s3b_start
+        ) * args.grad_accum * args.batch_size * s3_body
         stream_s1 = stream_token_batches(hf_tok_iter, args.seq_len, args.batch_size, bos_token_id=bos_id)
         stream_s3 = stream_token_batches(
             hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3_skip_toks, bos_token_id=bos_id
         )
+        stream_s3b = stream_token_batches(
+            hf_tok_iter, s3_seq_len, args.batch_size, skip_tokens=s3b_skip_toks, bos_token_id=bos_id
+        )
 
     min_dist = args.local_window + 16
+    if s1_repeat_mix_prob > 0.0 or args.repeat_mix_prob > 0.0:
+        sent_end_ids = _resolve_sentence_end_ids(tok)
+        if s1_repeat_mix_prob > 0.0:
+            stream_s1 = mix_boundary_repetitions(
+                stream_s1,
+                s1_repeat_mix_prob,
+                span_len=args.repeat_span_len,
+                min_gap=args.local_window,
+                sentence_end_ids=sent_end_ids,
+                seed=151,
+                start_batch=s1_start,
+            )
+        if args.repeat_mix_prob > 0.0:
+            stream_s3 = mix_boundary_repetitions(
+                stream_s3,
+                args.repeat_mix_prob,
+                span_len=args.repeat_span_len,
+                min_gap=args.local_window,
+                sentence_end_ids=sent_end_ids,
+                seed=252,
+                start_batch=s3_start * args.grad_accum,
+            )
+            stream_s3b = mix_boundary_repetitions(
+                stream_s3b,
+                args.repeat_mix_prob,
+                span_len=args.repeat_span_len,
+                min_gap=args.local_window,
+                sentence_end_ids=sent_end_ids,
+                seed=353,
+                start_batch=s3b_start * args.grad_accum,
+            )
     if s1_niah_mix_prob > 0.0:
         stream_s1 = mix_synthetic_retrieval(
             stream_s1,
@@ -933,6 +1245,15 @@ def main() -> None:
             max_needles=args.niah_max_needles,
             chain_prob=args.niah_chain_prob,
             seed=202 + s3_start,
+        )
+        stream_s3b = mix_synthetic_retrieval(
+            stream_s3b,
+            tok,
+            args.niah_mix_prob,
+            min_distance=min_dist,
+            max_needles=args.niah_max_needles,
+            chain_prob=args.niah_chain_prob,
+            seed=303 + s3b_start,
         )
 
     filler_toks: list[int] | None = None
@@ -974,6 +1295,9 @@ def main() -> None:
             router_sem_mode=args.router_sem_mode,
             router_sem_scale=router_sem_scale,
             router_hnov_scale=router_hnov_scale,
+            keep_reader_layers=tuple(keep_reader_layers),
+            use_integral_state=args.use_integral_state,
+            integral_layers=tuple(integral_layers),
             share_backbone=True,
         )
         del teacher
@@ -985,20 +1309,36 @@ def main() -> None:
         n_total = sum(p.numel() for p in student.parameters())
         n_adapt = sum(p.numel() for p in adapter_params)
         n_adapted_layers = sum(1 for blk in student.layers if blk.mixer.is_adapted)
+        n_kept_readers = sum(1 for blk in student.layers if getattr(blk.mixer, "is_kept_reader", False))
+        n_integral_layers = sum(1 for blk in student.layers if getattr(blk.mixer, "has_integral_state", False))
+        extra_tags = []
+        if n_kept_readers:
+            extra_tags.append(f"readers={list(student.config.keep_reader_layers)}")
+        if n_integral_layers:
+            extra_tags.append(f"integral={n_integral_layers}L")
+        extra_str = (", " + ", ".join(extra_tags)) if extra_tags else ""
         print(
-            f"Backbone 100% frozen ({n_total/1e6:.1f}M params stored, {n_adapted_layers}/{len(student.layers)} adapted layers) | "
+            f"Backbone 100% frozen ({n_total/1e6:.1f}M params stored, {n_adapted_layers}/{len(student.layers)} adapted layers{extra_str}) | "
             f"Side-adapter: {n_adapt/1e6:.2f}M trainable ({2*n_adapt/1e6:.1f} MB BF16)",
             flush=True,
         )
+        orig_moe_router_pairs: list[tuple[torch.nn.Parameter, torch.Tensor]] = [
+            (p, p.detach().clone()) for _, p in find_bf16_moe_router_params(student)
+        ]
+        orig_moe_router_state: dict[str, torch.Tensor] = {
+            pname: p.detach().clone() for pname, p in find_bf16_moe_router_params(student)
+        }
         if args.resume and state_file.exists():
             load_side_adapter(student, out_dir)
+            s3b_tag = f", stage3b_step={s3b_start}/{args.stage3b_steps}" if args.stage3b_steps > 0 else ""
             print(
-                f"[Resume] Loaded {out_dir} (stage1_step={s1_start}/{args.stage1_steps}, stage3_step={s3_start}/{args.stage3_steps})",
+                f"[Resume] Loaded {out_dir} (stage1_step={s1_start}/{args.stage1_steps}, stage3_step={s3_start}/{args.stage3_steps}{s3b_tag})",
                 flush=True,
             )
 
-        with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
-            s_logits = student(sample, force_routing="all_kv").float().cpu()
+        with _with_frozen_router_snapshot(orig_moe_router_pairs):
+            with torch.amp.autocast("cuda", dtype=dtype, enabled=(device.type == "cuda")):
+                s_logits = student(sample, force_routing="all_kv").float().cpu()
         diff = (t_logits - s_logits).abs()
         step0_max = float(diff.max().item())
         step0_mean = float(diff.mean().item())
@@ -1018,7 +1358,7 @@ def main() -> None:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
-    def _save_ckpt(stage_name: str, s1_done: int, s3_done: int) -> None:
+    def _save_ckpt(stage_name: str, s1_done: int, s3_done: int, s3b_done: int = 0) -> None:
         export_side_adapter(
             student,
             out_dir,
@@ -1035,6 +1375,7 @@ def main() -> None:
                 "stage": stage_name,
                 "stage1_step": s1_done,
                 "stage3_step": s3_done,
+                "stage3b_step": s3b_done,
                 "seq_len": args.seq_len,
                 "stage3_seq_len": s3_seq_len,
                 "niah_mix_prob": args.niah_mix_prob,
@@ -1053,14 +1394,27 @@ def main() -> None:
                 "peft_lora": peft_lora,
                 "peft_lora_sha256": peft_lora_sha256,
                 "peft_lora_revision": peft_lora_revision,
+                "teacher_tlce": bool(args.teacher_tlce),
+                "tlce_threshold": args.tlce_threshold,
+                "tlce_max_weight": args.tlce_max_weight,
+                "repeat_mix_prob": args.repeat_mix_prob,
+                "stage1_repeat_mix_prob": s1_repeat_mix_prob,
+                "repeat_span_len": args.repeat_span_len,
+                "stage3b_kl_weight": args.stage3b_kl_weight,
+                "stage3b_ce_weight": args.stage3b_ce_weight,
+                "unfreeze_moe_routers": bool(args.unfreeze_moe_routers),
+                "keep_reader_layers": list(student.config.keep_reader_layers),
+                "use_integral_state": bool(student.config.use_integral_state),
+                "integral_layers": list(student.config.integral_layers),
             },
         )
 
     t0 = time.perf_counter()
+    m3b = None
     try:
         def _on_s1_step(step: int, _loss: float) -> None:
             if args.save_every > 0 and (step % args.save_every == 0 or step == args.stage1_steps):
-                _save_ckpt("stage1", step, s3_start)
+                _save_ckpt("stage1", step, s3_start, s3b_start)
 
         m1 = stage1_block_exit_transfer(
             student,
@@ -1070,6 +1424,7 @@ def main() -> None:
             amp_dtype=dtype,
             start_step=s1_start,
             log_every=args.log_every,
+            sadl_diag_every=args.sadl_diag_every,
             on_step_end=_on_s1_step,
         )
         print(f"[Stage 1] steps={m1.steps} (T={args.seq_len}, {time.perf_counter()-t0:.1f}s) loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}", flush=True)
@@ -1079,7 +1434,7 @@ def main() -> None:
 
         def _on_s3_step(step: int, _loss: float) -> None:
             if args.save_every > 0 and (step % args.save_every == 0 or step == args.stage3_steps):
-                _save_ckpt("stage3", args.stage1_steps, step)
+                _save_ckpt("stage3", args.stage1_steps, step, s3b_start)
 
         t3 = time.perf_counter()
         m3 = stage3_block_exit_kl_recovery(
@@ -1089,16 +1444,54 @@ def main() -> None:
             lr=args.stage3_lr,
             max_steps=args.stage3_steps,
             grad_accum=args.grad_accum,
+            teacher_tlce=args.teacher_tlce,
+            tlce_threshold=args.tlce_threshold,
+            tlce_max_weight=args.tlce_max_weight,
             amp_dtype=dtype,
             start_step=s3_start,
             log_every=args.log_every,
+            sadl_diag_every=args.sadl_diag_every,
             on_step_end=_on_s3_step,
         )
         print(
             f"[Stage 3] steps={m3.steps}x{args.grad_accum} (T={s3_seq_len}, ckpt={args.grad_checkpointing}, "
-            f"{time.perf_counter()-t3:.1f}s) teacher_kl {m3.start_loss:.4f} -> {m3.end_loss:.4f}",
+            f"tlce={args.teacher_tlce}, {time.perf_counter()-t3:.1f}s) teacher_kl {m3.start_loss:.4f} -> {m3.end_loss:.4f}",
             flush=True,
         )
+
+        if args.stage3b_steps > 0:
+            def _on_s3b_step(step: int, _loss: float) -> None:
+                if args.save_every > 0 and (step % args.save_every == 0 or step == args.stage3b_steps):
+                    _save_ckpt("stage3b", args.stage1_steps, args.stage3_steps, step)
+
+            t3b = time.perf_counter()
+            m3b = stage3b_kl_anchored_sft(
+                student,
+                stream_s3b,
+                teacher=None,
+                lr=args.stage3b_lr,
+                moe_router_lr=args.stage3b_moe_router_lr,
+                max_steps=args.stage3b_steps,
+                grad_accum=args.grad_accum,
+                kl_weight=args.stage3b_kl_weight,
+                ce_weight=args.stage3b_ce_weight,
+                unfreeze_moe_routers=args.unfreeze_moe_routers,
+                orig_moe_router_state=(orig_moe_router_state if orig_moe_router_state else None),
+                teacher_tlce=args.teacher_tlce,
+                tlce_threshold=args.tlce_threshold,
+                tlce_max_weight=args.tlce_max_weight,
+                amp_dtype=dtype,
+                start_step=s3b_start,
+                log_every=args.log_every,
+                sadl_diag_every=args.sadl_diag_every,
+                on_step_end=_on_s3b_step,
+            )
+            print(
+                f"[Stage 3b] steps={m3b.steps}x{args.grad_accum} (T={s3_seq_len}, kl_w={args.stage3b_kl_weight}, "
+                f"ce_w={args.stage3b_ce_weight}, tlce={args.teacher_tlce}, moe_routers={args.unfreeze_moe_routers}, "
+                f"{time.perf_counter()-t3b:.1f}s) loss {m3b.start_loss:.4f} -> {m3b.end_loss:.4f}",
+                flush=True,
+            )
     finally:
         student.set_gradient_checkpointing(False)
         if hf_tok_iter is not None and hasattr(hf_tok_iter, "close"):
@@ -1130,6 +1523,7 @@ def main() -> None:
             "stage": "done",
             "stage1_step": args.stage1_steps,
             "stage3_step": args.stage3_steps,
+            "stage3b_step": args.stage3b_steps,
             "seq_len": args.seq_len,
             "stage3_seq_len": s3_seq_len,
             "niah_mix_prob": args.niah_mix_prob,
@@ -1148,6 +1542,18 @@ def main() -> None:
             "peft_lora": peft_lora,
             "peft_lora_sha256": peft_lora_sha256,
             "peft_lora_revision": peft_lora_revision,
+            "teacher_tlce": bool(args.teacher_tlce),
+            "tlce_threshold": args.tlce_threshold,
+            "tlce_max_weight": args.tlce_max_weight,
+            "repeat_mix_prob": args.repeat_mix_prob,
+            "stage1_repeat_mix_prob": s1_repeat_mix_prob,
+            "repeat_span_len": args.repeat_span_len,
+            "stage3b_kl_weight": args.stage3b_kl_weight,
+            "stage3b_ce_weight": args.stage3b_ce_weight,
+            "unfreeze_moe_routers": bool(args.unfreeze_moe_routers),
+            "keep_reader_layers": list(student.config.keep_reader_layers),
+            "use_integral_state": bool(student.config.use_integral_state),
+            "integral_layers": list(student.config.integral_layers),
         },
     )
     ad_file = out_path / "ark_gdn_adapter.safetensors"
@@ -1162,6 +1568,9 @@ def main() -> None:
         "adapter_params": n_adapt,
         "adapted_layers": n_adapted_layers,
         "total_layers": len(student.layers),
+        "keep_reader_layers": list(student.config.keep_reader_layers),
+        "use_integral_state": bool(student.config.use_integral_state),
+        "integral_layers": list(student.config.integral_layers),
         "adapter_file_mib": round(ad_mib, 2),
         "peak_train_vram_gib": round(peak_train_gib, 2),
         "seq_len": args.seq_len,
@@ -1171,6 +1580,14 @@ def main() -> None:
         "stage1_niah_mix_prob": s1_niah_mix_prob,
         "niah_max_needles": args.niah_max_needles,
         "niah_chain_prob": args.niah_chain_prob,
+        "teacher_tlce": bool(args.teacher_tlce),
+        "tlce_threshold": args.tlce_threshold,
+        "tlce_max_weight": args.tlce_max_weight,
+        "repeat_mix_prob": args.repeat_mix_prob,
+        "stage1_repeat_mix_prob": s1_repeat_mix_prob,
+        "repeat_span_len": args.repeat_span_len,
+        "unfreeze_moe_routers": bool(args.unfreeze_moe_routers),
+        "sadl_diag_every": args.sadl_diag_every,
         "router_sem_mode": student.config.router_sem_mode,
         "router_sem_scale": student.config.router_sem_scale,
         "router_hnov_scale": student.config.router_hnov_scale,
@@ -1181,12 +1598,17 @@ def main() -> None:
         "step0_all_kv": {"max": step0_max, "mean": step0_mean, "kl": step0_kl, "argmax": step0_argmax},
         "stage1": m1.__dict__,
         "stage3": m3.__dict__,
+        "stage3b": (m3b.__dict__ if m3b is not None else None),
         "calibration_quantile_fraction": realized_cal,
         "ppl_1k": {},
         "ppl_2k": {},
     }
-    if s1_start > 0 or s3_start > 0:
-        results["resumed_from"] = {"stage1_step": s1_start, "stage3_step": s3_start}
+    if s1_start > 0 or s3_start > 0 or s3b_start > 0:
+        results["resumed_from"] = {
+            "stage1_step": s1_start,
+            "stage3_step": s3_start,
+            "stage3b_step": s3b_start,
+        }
 
     student_modes = [
         ("window_only", {"force_routing": "window_only"}),

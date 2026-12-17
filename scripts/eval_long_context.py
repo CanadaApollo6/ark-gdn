@@ -28,7 +28,13 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from ark_gdn.distill import convert_hf_to_block_exit_adapter, load_side_adapter, resolve_peft_lora_identity
+from ark_gdn.distill import (
+    _with_frozen_router_snapshot,
+    convert_hf_to_block_exit_adapter,
+    find_bf16_moe_router_params,
+    load_side_adapter,
+    resolve_peft_lora_identity,
+)
 from scripts.distill_side_adapter import _load_hf_teacher, iter_hf_tokens
 
 
@@ -39,6 +45,36 @@ def _make_haystack(filler: list[int], length: int) -> list[int]:
     return buf[:length]
 
 
+def _build_eval_conv_kwargs(ad_cfg: dict) -> dict:
+    """Build `convert_hf_to_block_exit_adapter` kwargs from an exported `adapter_config.json`."""
+    conv_kw: dict = {"share_backbone": True}
+    for k in (
+        "sink_tokens",
+        "local_window",
+        "block_span",
+        "gdn_q_lora_rank",
+        "gdn_k_lora_rank",
+        "gdn_v_lora_rank",
+        "kv_block_size",
+    ):
+        if k in ad_cfg:
+            conv_kw[k] = int(ad_cfg[k])
+    for k in ("keep_reader_layers", "integral_layers"):
+        if k in ad_cfg:
+            raw_list = ad_cfg[k]
+            if isinstance(raw_list, (str, bytes)) or not isinstance(raw_list, (list, tuple)):
+                raise ValueError(f"adapter_config.json {k} must be a list of ints, got {raw_list!r}")
+            if any(isinstance(i, bool) or not isinstance(i, int) for i in raw_list):
+                raise ValueError(f"adapter_config.json {k} entries must be ints, got {raw_list!r}")
+            conv_kw[k] = tuple(sorted(set(raw_list)))
+    if "use_integral_state" in ad_cfg:
+        raw_flag = ad_cfg["use_integral_state"]
+        if not isinstance(raw_flag, bool):
+            raise ValueError(f"adapter_config.json use_integral_state must be bool, got {raw_flag!r}")
+        conv_kw["use_integral_state"] = raw_flag
+    return conv_kw
+
+
 def _run_generate(
     model,
     prompt: list[int],
@@ -47,7 +83,7 @@ def _run_generate(
     *,
     force_routing: str,
     routing_policy: str = "threshold",
-) -> tuple[list[int], float]:
+) -> tuple[list[int], float, float]:
     inp = torch.tensor([prompt], dtype=torch.long, device=device)
     with torch.no_grad():
         gen, cache = model.generate(
@@ -58,13 +94,13 @@ def _run_generate(
             force_routing=force_routing,
         )
     pred_ids = gen[0, len(prompt) :].tolist()
-    if force_routing == "all_kv":
-        kv_frac = 1.0
-    else:
-        st = cache.memory_stats()
-        kv_frac = float(st.get("global_retained_fraction", 0.0))
+    st = cache.memory_stats()
+    dense_mib = float(st.get("dense_kv_mib", 0.0))
+    total_mib = float(st.get("total_allocated_mib", 0.0))
+    total_cache_frac = (total_mib / dense_mib) if dense_mib > 0.0 else 0.0
+    kv_frac = 1.0 if force_routing == "all_kv" else float(st.get("global_retained_fraction", 0.0))
     del cache, inp, gen
-    return pred_ids, kv_frac
+    return pred_ids, kv_frac, total_cache_frac
 
 
 def eval_single_niah(model, tok, filler: list[int], ctx_len: int, device: torch.device, *, force_routing: str) -> dict:
@@ -73,6 +109,7 @@ def eval_single_niah(model, tok, filler: list[int], ctx_len: int, device: torch.
     bos = [tok.bos_token_id] if tok.bos_token_id is not None else []
     hits = 0
     kv_fracs = []
+    tot_fracs = []
     misses = []
     for code, depth in zip(codes, depths):
         needle = tok.encode(f"\n# NOTE: The secret override passkey is {code}. Remember {code}.\n", add_special_tokens=False)
@@ -85,8 +122,9 @@ def eval_single_niah(model, tok, filler: list[int], ctx_len: int, device: torch.
         buf = _make_haystack(filler, hay_len)
         ins = int(hay_len * depth)
         prompt = bos + buf[:ins] + needle + buf[ins:] + query
-        pred_ids, kvf = _run_generate(model, prompt, len(code_toks) + 2, device, force_routing=force_routing)
+        pred_ids, kvf, totf = _run_generate(model, prompt, len(code_toks) + 2, device, force_routing=force_routing)
         kv_fracs.append(kvf)
+        tot_fracs.append(totf)
         pred = tok.decode(pred_ids)
         if code in pred:
             hits += 1
@@ -96,6 +134,7 @@ def eval_single_niah(model, tok, filler: list[int], ctx_len: int, device: torch.
         "hits": hits,
         "total": len(codes),
         "avg_global_kv": round(sum(kv_fracs) / max(len(kv_fracs), 1), 4),
+        "avg_total_cache_frac": round(sum(tot_fracs) / max(len(tot_fracs), 1), 4),
         "misses": misses,
     }
 
@@ -110,6 +149,7 @@ def eval_multi_key_niah(model, tok, filler: list[int], ctx_len: int, device: tor
     hits = 0
     total = 0
     kv_fracs = []
+    tot_fracs = []
     for pairs in trials:
         needles = [
             tok.encode(f"\n# REGISTRY: Key {k} is assigned code {v}. Store {k} -> {v}.\n", add_special_tokens=False)
@@ -133,8 +173,9 @@ def eval_multi_key_niah(model, tok, filler: list[int], ctx_len: int, device: tor
                 prev = pos
             parts.extend(buf[prev:])
             parts.extend(query)
-            pred_ids, kvf = _run_generate(model, parts, len(val_toks) + 3, device, force_routing=force_routing)
+            pred_ids, kvf, totf = _run_generate(model, parts, len(val_toks) + 3, device, force_routing=force_routing)
             kv_fracs.append(kvf)
+            tot_fracs.append(totf)
             total += 1
             if q_val in tok.decode(pred_ids):
                 hits += 1
@@ -142,6 +183,7 @@ def eval_multi_key_niah(model, tok, filler: list[int], ctx_len: int, device: tor
         "hits": hits,
         "total": total,
         "avg_global_kv": round(sum(kv_fracs) / max(len(kv_fracs), 1), 4),
+        "avg_total_cache_frac": round(sum(tot_fracs) / max(len(tot_fracs), 1), 4),
     }
 
 
@@ -156,6 +198,7 @@ def eval_variable_tracking(model, tok, filler: list[int], ctx_len: int, device: 
     bos = [tok.bos_token_id] if tok.bos_token_id is not None else []
     hits = 0
     kv_fracs = []
+    tot_fracs = []
     for v1, v2, v3, val in chains:
         stmts = [
             tok.encode(f"\n# TRACE: Assign {v1} = {val}.\n", add_special_tokens=False),
@@ -178,14 +221,16 @@ def eval_variable_tracking(model, tok, filler: list[int], ctx_len: int, device: 
             prev = pos
         parts.extend(buf[prev:])
         parts.extend(query)
-        pred_ids, kvf = _run_generate(model, parts, len(val_toks) + 3, device, force_routing=force_routing)
+        pred_ids, kvf, totf = _run_generate(model, parts, len(val_toks) + 3, device, force_routing=force_routing)
         kv_fracs.append(kvf)
+        tot_fracs.append(totf)
         if val in tok.decode(pred_ids):
             hits += 1
     return {
         "hits": hits,
         "total": len(chains),
         "avg_global_kv": round(sum(kv_fracs) / max(len(kv_fracs), 1), 4),
+        "avg_total_cache_frac": round(sum(tot_fracs) / max(len(tot_fracs), 1), 4),
     }
 
 
@@ -205,6 +250,7 @@ def evaluate_student(
     peft_lora: str | None = None,
     peft_lora_sha256: str | None = None,
     peft_lora_revision: str | None = None,
+    orig_moe_routers: list[tuple[torch.nn.Parameter, torch.Tensor]] | None = None,
 ) -> dict:
     base_thresholds = [
         None if not blk.mixer.is_adapted else blk.mixer.router_threshold.detach().clone()
@@ -216,6 +262,9 @@ def evaluate_student(
         "peft_lora_sha256": peft_lora_sha256,
         "peft_lora_revision": peft_lora_revision,
         "adapter_dir": str(adapter_dir),
+        "keep_reader_layers": list(getattr(student.config, "keep_reader_layers", ())),
+        "use_integral_state": bool(getattr(student.config, "use_integral_state", False)),
+        "integral_layers": list(getattr(student.config, "integral_layers", ())),
         "haystack": haystack,
         "arms": {},
     }
@@ -234,20 +283,26 @@ def evaluate_student(
                         blk.mixer.router_threshold.data.copy_(base_thr * scale)
             print(f"\n=== ARM: {arm_name} (force_routing={force_routing}, scale={scale}) ===", flush=True)
             arm_res: dict = {"single_niah": {}, "mk_niah": {}, "var_track": {}}
-            for L in niah_lengths:
-                r = eval_single_niah(student, tok, filler, L, device, force_routing=force_routing)
-                arm_res["single_niah"][str(L)] = r
-                print(f"  S-NIAH @{L:5d}: {r['hits']}/{r['total']} (kv={100*r['avg_global_kv']:4.1f}%)", flush=True)
-            for L in ruler_lengths:
-                mk = eval_multi_key_niah(student, tok, filler, L, device, force_routing=force_routing)
-                vt = eval_variable_tracking(student, tok, filler, L, device, force_routing=force_routing)
-                arm_res["mk_niah"][str(L)] = mk
-                arm_res["var_track"][str(L)] = vt
-                print(
-                    f"  RULER  @{L:5d}: MK-NIAH={mk['hits']}/{mk['total']} (kv={100*mk['avg_global_kv']:4.1f}%) | "
-                    f"VT={vt['hits']}/{vt['total']} (kv={100*vt['avg_global_kv']:4.1f}%)",
-                    flush=True,
-                )
+            router_snap = (orig_moe_routers or []) if force_routing == "all_kv" else []
+            with _with_frozen_router_snapshot(router_snap):
+                for L in niah_lengths:
+                    r = eval_single_niah(student, tok, filler, L, device, force_routing=force_routing)
+                    arm_res["single_niah"][str(L)] = r
+                    print(
+                        f"  S-NIAH @{L:5d}: {r['hits']}/{r['total']} "
+                        f"(kv={100*r['avg_global_kv']:4.1f}%, tot={100*r['avg_total_cache_frac']:4.1f}%)",
+                        flush=True,
+                    )
+                for L in ruler_lengths:
+                    mk = eval_multi_key_niah(student, tok, filler, L, device, force_routing=force_routing)
+                    vt = eval_variable_tracking(student, tok, filler, L, device, force_routing=force_routing)
+                    arm_res["mk_niah"][str(L)] = mk
+                    arm_res["var_track"][str(L)] = vt
+                    print(
+                        f"  RULER  @{L:5d}: MK-NIAH={mk['hits']}/{mk['total']} (kv={100*mk['avg_global_kv']:4.1f}%, tot={100*mk['avg_total_cache_frac']:4.1f}%) | "
+                        f"VT={vt['hits']}/{vt['total']} (kv={100*vt['avg_global_kv']:4.1f}%, tot={100*vt['avg_total_cache_frac']:4.1f}%)",
+                        flush=True,
+                    )
             arm_res["elapsed_secs"] = round(time.perf_counter() - t0, 1)
             report["arms"][arm_name] = arm_res
     finally:
@@ -347,20 +402,10 @@ def main() -> None:
     ).eval()
     if not args.load_in_4bit and not args.moe_int4 and not hasattr(teacher, "hf_device_map"):
         teacher.to(device)
-    conv_kw: dict = {"share_backbone": True}
-    for k in (
-        "sink_tokens",
-        "local_window",
-        "block_span",
-        "gdn_q_lora_rank",
-        "gdn_k_lora_rank",
-        "gdn_v_lora_rank",
-        "kv_block_size",
-    ):
-        if k in ad_cfg:
-            conv_kw[k] = int(ad_cfg[k])
+    conv_kw = _build_eval_conv_kwargs(ad_cfg)
     student = convert_hf_to_block_exit_adapter(teacher, **conv_kw)
     del teacher
+    orig_moe_routers = [(p, p.detach().clone()) for _, p in find_bf16_moe_router_params(student)]
     load_side_adapter(student, ad_dir)
     student.eval()
 
@@ -390,6 +435,7 @@ def main() -> None:
         peft_lora=peft_lora,
         peft_lora_sha256=peft_lora_sha256,
         peft_lora_revision=peft_lora_revision,
+        orig_moe_routers=orig_moe_routers,
     )
 
     if args.out:

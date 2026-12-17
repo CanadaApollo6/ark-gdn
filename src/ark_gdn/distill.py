@@ -1908,6 +1908,7 @@ def stage3b_kl_anchored_sft(
     kl_weight: float = 1.0,
     ce_weight: float = 1.0,
     unfreeze_moe_routers: bool = False,
+    orig_moe_router_state: dict[str, torch.Tensor] | None = None,
     teacher_tlce: bool = False,
     tlce_threshold: float = 1.0,
     tlce_max_weight: float = 5.0,
@@ -1962,14 +1963,31 @@ def stage3b_kl_anchored_sft(
 
     moe_router_params: list[nn.Parameter] = []
     orig_router_state: list[tuple[nn.Parameter, torch.Tensor]] = []
-    if unfreeze_moe_routers:
-        for _, p in find_bf16_moe_router_params(student):
-            if id(p) in seen_train_ids:
-                continue
-            p.requires_grad_(True)
-            seen_train_ids.add(id(p))
-            moe_router_params.append(p)
-            orig_router_state.append((p, p.detach().clone()))
+    if unfreeze_moe_routers or orig_moe_router_state:
+        discovered_routers = find_bf16_moe_router_params(student)
+        if orig_moe_router_state is not None:
+            discovered_names = {pname for pname, _ in discovered_routers}
+            missing_r = sorted(discovered_names - set(orig_moe_router_state.keys()))
+            extra_r = sorted(set(orig_moe_router_state.keys()) - discovered_names)
+            if missing_r or extra_r:
+                raise ValueError(
+                    f"orig_moe_router_state keys mismatch: missing={missing_r[:5]}, unexpected={extra_r[:5]}"
+                )
+        for pname, p in discovered_routers:
+            if orig_moe_router_state is not None:
+                orig_t = orig_moe_router_state[pname]
+                if tuple(orig_t.shape) != tuple(p.shape):
+                    raise ValueError(
+                        f"orig_moe_router_state[{pname!r}] shape {tuple(orig_t.shape)} != param shape {tuple(p.shape)}"
+                    )
+                anchor_t = orig_t.detach().to(device=p.device, dtype=p.dtype).clone()
+            else:
+                anchor_t = p.detach().clone()
+            orig_router_state.append((p, anchor_t))
+            if unfreeze_moe_routers and id(p) not in seen_train_ids:
+                p.requires_grad_(True)
+                seen_train_ids.add(id(p))
+                moe_router_params.append(p)
 
     all_train_params = gdn_params + moe_router_params
     if not all_train_params:
