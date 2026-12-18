@@ -428,6 +428,14 @@ def _validate_resume_state(
     keep_reader_layers: list[int] | tuple[int, ...] | None = None,
     use_integral_state: bool | None = None,
     integral_layers: list[int] | tuple[int, ...] | None = None,
+    router_mlp_rank: int | None = None,
+    router_prior_count: float | None = None,
+    router_block_carry: float | None = None,
+    allow_neg_eigval: bool | None = None,
+    value_weighted_oracle: bool | None = None,
+    router_listnet_weight: float | None = None,
+    stage3_router_weight: float | None = None,
+    stage3_router_layers: int | None = None,
     stage1_steps: int | None = None,
     stage3_steps: int | None = None,
     stage3b_steps: int | None = None,
@@ -487,6 +495,23 @@ def _validate_resume_state(
         checks.append(("use_integral_state", bool(use_integral_state)))
     if norm_integral is not None:
         checks.append(("integral_layers", norm_integral))
+    if router_mlp_rank is not None:
+        checks.append(("router_mlp_rank", int(router_mlp_rank)))
+    if router_prior_count is not None:
+        checks.append(("router_prior_count", float(router_prior_count)))
+    if router_block_carry is not None:
+        checks.append(("router_block_carry", float(router_block_carry)))
+    if allow_neg_eigval is not None:
+        checks.append(("allow_neg_eigval", bool(allow_neg_eigval)))
+    if value_weighted_oracle is not None:
+        checks.append(("value_weighted_oracle", bool(value_weighted_oracle)))
+    if router_listnet_weight is not None:
+        checks.append(("router_listnet_weight", float(router_listnet_weight)))
+    if stage3_router_weight is not None:
+        checks.append(("stage3_router_weight", float(stage3_router_weight)))
+    prev_s3_rw = float(saved.get("stage3_router_weight") or 0.0)
+    if stage3_router_layers is not None and ((stage3_router_weight or 0.0) > 0.0 or prev_s3_rw > 0.0):
+        checks.append(("stage3_router_layers", int(stage3_router_layers)))
     if "peft_lora" in saved or peft_lora is not None:
         prev_lora = saved.get("peft_lora", None)
         if prev_lora != peft_lora:
@@ -558,6 +583,34 @@ def _validate_resume_state(
                     f"Resume adapter_config integral_layers mismatch: adapter_config.json has {ad_int_layers!r}, "
                     f"got {norm_integral!r}. Use a new --out-dir or omit --resume when changing architecture."
                 )
+        if router_mlp_rank is not None:
+            ad_mlp = adapter_config.get("router_mlp_rank", 0)
+            if isinstance(ad_mlp, bool) or not isinstance(ad_mlp, int) or ad_mlp != int(router_mlp_rank):
+                raise ValueError(
+                    f"Resume adapter_config router_mlp_rank mismatch: adapter_config.json has {ad_mlp!r}, "
+                    f"got {int(router_mlp_rank)!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
+        if router_prior_count is not None:
+            ad_pc = adapter_config.get("router_prior_count", 0.0)
+            if isinstance(ad_pc, bool) or not isinstance(ad_pc, (int, float)) or abs(float(ad_pc) - float(router_prior_count)) > 1e-6:
+                raise ValueError(
+                    f"Resume adapter_config router_prior_count mismatch: adapter_config.json has {ad_pc!r}, "
+                    f"got {float(router_prior_count)!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
+        if router_block_carry is not None:
+            ad_bc = adapter_config.get("router_block_carry", 0.0)
+            if isinstance(ad_bc, bool) or not isinstance(ad_bc, (int, float)) or abs(float(ad_bc) - float(router_block_carry)) > 1e-6:
+                raise ValueError(
+                    f"Resume adapter_config router_block_carry mismatch: adapter_config.json has {ad_bc!r}, "
+                    f"got {float(router_block_carry)!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
+        if allow_neg_eigval is not None:
+            ad_neg = adapter_config.get("allow_neg_eigval", False)
+            if not isinstance(ad_neg, bool) or ad_neg != bool(allow_neg_eigval):
+                raise ValueError(
+                    f"Resume adapter_config allow_neg_eigval mismatch: adapter_config.json has {ad_neg!r}, "
+                    f"got {bool(allow_neg_eigval)!r}. Use a new --out-dir or omit --resume when changing architecture."
+                )
     report_matches = (
         legacy_report is not None
         and saved.get("stage") == "done"
@@ -582,8 +635,14 @@ def _validate_resume_state(
                 prev_val = False
             elif key in ("keep_reader_layers", "integral_layers"):
                 prev_val = []
-            elif key == "use_integral_state":
+            elif key in ("use_integral_state", "allow_neg_eigval", "value_weighted_oracle"):
                 prev_val = False
+            elif key == "router_mlp_rank":
+                prev_val = 0
+            elif key in ("router_prior_count", "router_block_carry", "router_listnet_weight", "stage3_router_weight"):
+                prev_val = 0.0
+            elif key == "stage3_router_layers":
+                prev_val = 4
             else:
                 continue
         else:
@@ -867,6 +926,15 @@ def main() -> None:
     p.add_argument("--keep-reader-layers", nargs="*", type=int, default=[], help="Global full-attention layer indices to keep as unadapted full-softmax Readers (arXiv:2611.01909)")
     p.add_argument("--use-integral-state", action="store_true", help="Enable dual-timescale Integral DeltaNet state on adapted layers (or --integral-layers subset)")
     p.add_argument("--integral-layers", nargs="*", type=int, default=[], help="Optional subset of adapted layer indices using Integral DeltaNet (requires --use-integral-state)")
+    p.add_argument("--v5", action="store_true", help="Enable Ark-GDN V5 defaults (router_mlp_rank=64, router_prior_count=16, router_block_carry=0.25, allow_neg_eigval, value-weighted oracle, ListNet=0.5, Stage-3 router co-train=0.15)")
+    p.add_argument("--router-mlp-rank", type=int, default=None, help="V5 residual 2-layer SiLU bottleneck MLP rank in router (default: 64 with --v5, else 0)")
+    p.add_argument("--router-prior-count", type=float, default=None, help="V5 lag-1 Bayesian-prior virtual block count (default: 16.0 with --v5, else 0.0)")
+    p.add_argument("--router-block-carry", type=float, default=None, help="V5 causal 2-token boundary straddle bridge weight (default: 0.25 with --v5, else 0.0)")
+    p.add_argument("--allow-neg-eigval", action=argparse.BooleanOptionalAction, default=None, help="V5 Householder reflection GDN beta in (0, 2) (default: True with --v5, else False)")
+    p.add_argument("--value-weighted-oracle", action=argparse.BooleanOptionalAction, default=None, help="V5 value-norm-weighted attention-impact router oracle (default: True with --v5, else False)")
+    p.add_argument("--router-listnet-weight", type=float, default=None, help="V5 ListNet ranking KL weight in router loss (default: 0.5 with --v5, else 0.0)")
+    p.add_argument("--stage3-router-weight", type=float, default=None, help="V5 Stage 3 auxiliary Teacher-TLCE router co-training weight (default: 0.15 with --v5, else 0.0)")
+    p.add_argument("--stage3-router-layers", type=int, default=4, help="V5 adapted layers per microbatch for Stage 3 router co-training (default: 4)")
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--log-every", type=int, default=20, help="Print live step progress every N steps (0 disables)")
     p.add_argument("--save-every", type=int, default=50, help="Atomically checkpoint side-adapter + train_state.json every N steps (0 disables)")
@@ -936,6 +1004,26 @@ def main() -> None:
         raise ValueError(f"--router-sem-scale must be > 0, got {router_sem_scale}")
     if router_hnov_scale < 0.0:
         raise ValueError(f"--router-hnov-scale must be >= 0, got {router_hnov_scale}")
+    router_mlp_rank = (64 if args.v5 else 0) if args.router_mlp_rank is None else int(args.router_mlp_rank)
+    router_prior_count = (16.0 if args.v5 else 0.0) if args.router_prior_count is None else float(args.router_prior_count)
+    router_block_carry = (0.25 if args.v5 else 0.0) if args.router_block_carry is None else float(args.router_block_carry)
+    allow_neg_eigval = bool(args.v5) if args.allow_neg_eigval is None else bool(args.allow_neg_eigval)
+    value_weighted_oracle = bool(args.v5) if args.value_weighted_oracle is None else bool(args.value_weighted_oracle)
+    router_listnet_weight = (0.5 if args.v5 else 0.0) if args.router_listnet_weight is None else float(args.router_listnet_weight)
+    stage3_router_weight = (0.15 if args.v5 else 0.0) if args.stage3_router_weight is None else float(args.stage3_router_weight)
+    stage3_router_layers = int(args.stage3_router_layers)
+    if router_mlp_rank < 0:
+        raise ValueError(f"--router-mlp-rank must be >= 0, got {router_mlp_rank}")
+    if not math.isfinite(router_prior_count) or router_prior_count < 0.0:
+        raise ValueError(f"--router-prior-count must be finite and >= 0, got {router_prior_count}")
+    if not math.isfinite(router_block_carry) or router_block_carry < 0.0:
+        raise ValueError(f"--router-block-carry must be finite and >= 0, got {router_block_carry}")
+    if not math.isfinite(router_listnet_weight) or router_listnet_weight < 0.0:
+        raise ValueError(f"--router-listnet-weight must be finite and >= 0, got {router_listnet_weight}")
+    if not math.isfinite(stage3_router_weight) or stage3_router_weight < 0.0:
+        raise ValueError(f"--stage3-router-weight must be finite and >= 0, got {stage3_router_weight}")
+    if stage3_router_layers < 1:
+        raise ValueError(f"--stage3-router-layers must be >= 1, got {stage3_router_layers}")
     s3_seq_len = args.stage3_seq_len if args.stage3_seq_len is not None else args.seq_len
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1028,6 +1116,14 @@ def main() -> None:
                 keep_reader_layers=keep_reader_layers,
                 use_integral_state=args.use_integral_state,
                 integral_layers=integral_layers,
+                router_mlp_rank=router_mlp_rank,
+                router_prior_count=router_prior_count,
+                router_block_carry=router_block_carry,
+                allow_neg_eigval=allow_neg_eigval,
+                value_weighted_oracle=value_weighted_oracle,
+                router_listnet_weight=router_listnet_weight,
+                stage3_router_weight=stage3_router_weight,
+                stage3_router_layers=stage3_router_layers,
                 stage1_steps=args.stage1_steps,
                 stage3_steps=args.stage3_steps,
                 stage3b_steps=args.stage3b_steps,
@@ -1096,6 +1192,14 @@ def main() -> None:
             keep_reader_layers=keep_reader_layers,
             use_integral_state=args.use_integral_state,
             integral_layers=integral_layers,
+            router_mlp_rank=router_mlp_rank,
+            router_prior_count=router_prior_count,
+            router_block_carry=router_block_carry,
+            allow_neg_eigval=allow_neg_eigval,
+            value_weighted_oracle=value_weighted_oracle,
+            router_listnet_weight=router_listnet_weight,
+            stage3_router_weight=stage3_router_weight,
+            stage3_router_layers=stage3_router_layers,
             stage1_steps=args.stage1_steps,
             stage3_steps=args.stage3_steps,
             stage3b_steps=args.stage3b_steps,
@@ -1298,6 +1402,10 @@ def main() -> None:
             keep_reader_layers=tuple(keep_reader_layers),
             use_integral_state=args.use_integral_state,
             integral_layers=tuple(integral_layers),
+            router_mlp_rank=router_mlp_rank,
+            router_prior_count=router_prior_count,
+            router_block_carry=router_block_carry,
+            allow_neg_eigval=allow_neg_eigval,
             share_backbone=True,
         )
         del teacher
@@ -1373,6 +1481,7 @@ def main() -> None:
             {
                 "teacher_model": args.model,
                 "stage": stage_name,
+                "calibrated": stage_name == "done",
                 "stage1_step": s1_done,
                 "stage3_step": s3_done,
                 "stage3b_step": s3b_done,
@@ -1406,6 +1515,14 @@ def main() -> None:
                 "keep_reader_layers": list(student.config.keep_reader_layers),
                 "use_integral_state": bool(student.config.use_integral_state),
                 "integral_layers": list(student.config.integral_layers),
+                "router_mlp_rank": int(student.config.router_mlp_rank),
+                "router_prior_count": float(student.config.router_prior_count),
+                "router_block_carry": float(student.config.router_block_carry),
+                "allow_neg_eigval": bool(student.config.allow_neg_eigval),
+                "value_weighted_oracle": bool(value_weighted_oracle),
+                "router_listnet_weight": float(router_listnet_weight),
+                "stage3_router_weight": float(stage3_router_weight),
+                "stage3_router_layers": int(stage3_router_layers),
             },
         )
 
@@ -1425,6 +1542,8 @@ def main() -> None:
             start_step=s1_start,
             log_every=args.log_every,
             sadl_diag_every=args.sadl_diag_every,
+            value_weighted_oracle=value_weighted_oracle,
+            router_listnet_weight=router_listnet_weight,
             on_step_end=_on_s1_step,
         )
         print(f"[Stage 1] steps={m1.steps} (T={args.seq_len}, {time.perf_counter()-t0:.1f}s) loss {m1.start_loss:.4f} -> {m1.end_loss:.4f}", flush=True)
@@ -1447,6 +1566,10 @@ def main() -> None:
             teacher_tlce=args.teacher_tlce,
             tlce_threshold=args.tlce_threshold,
             tlce_max_weight=args.tlce_max_weight,
+            router_loss_weight=stage3_router_weight,
+            router_layers_per_step=stage3_router_layers,
+            value_weighted_oracle=value_weighted_oracle,
+            router_listnet_weight=router_listnet_weight,
             amp_dtype=dtype,
             start_step=s3_start,
             log_every=args.log_every,
@@ -1521,6 +1644,7 @@ def main() -> None:
         {
             "teacher_model": args.model,
             "stage": "done",
+            "calibrated": True,
             "stage1_step": args.stage1_steps,
             "stage3_step": args.stage3_steps,
             "stage3b_step": args.stage3b_steps,
@@ -1554,6 +1678,14 @@ def main() -> None:
             "keep_reader_layers": list(student.config.keep_reader_layers),
             "use_integral_state": bool(student.config.use_integral_state),
             "integral_layers": list(student.config.integral_layers),
+            "router_mlp_rank": int(student.config.router_mlp_rank),
+            "router_prior_count": float(student.config.router_prior_count),
+            "router_block_carry": float(student.config.router_block_carry),
+            "allow_neg_eigval": bool(student.config.allow_neg_eigval),
+            "value_weighted_oracle": bool(value_weighted_oracle),
+            "router_listnet_weight": float(router_listnet_weight),
+            "stage3_router_weight": float(stage3_router_weight),
+            "stage3_router_layers": int(stage3_router_layers),
         },
     )
     ad_file = out_path / "ark_gdn_adapter.safetensors"
@@ -1571,6 +1703,14 @@ def main() -> None:
         "keep_reader_layers": list(student.config.keep_reader_layers),
         "use_integral_state": bool(student.config.use_integral_state),
         "integral_layers": list(student.config.integral_layers),
+        "router_mlp_rank": int(student.config.router_mlp_rank),
+        "router_prior_count": float(student.config.router_prior_count),
+        "router_block_carry": float(student.config.router_block_carry),
+        "allow_neg_eigval": bool(student.config.allow_neg_eigval),
+        "value_weighted_oracle": bool(value_weighted_oracle),
+        "router_listnet_weight": float(router_listnet_weight),
+        "stage3_router_weight": float(stage3_router_weight),
+        "stage3_router_layers": int(stage3_router_layers),
         "adapter_file_mib": round(ad_mib, 2),
         "peak_train_vram_gib": round(peak_train_gib, 2),
         "seq_len": args.seq_len,

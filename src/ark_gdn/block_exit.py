@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import math
 import operator
+import struct
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
@@ -156,6 +157,67 @@ def _running_zscore_causal(sig: torch.Tensor) -> tuple[torch.Tensor, torch.Tenso
     std = (csq / cnt - mean * mean).clamp_min(1e-4).sqrt()
     z = ((s_f - mean) / std).clamp(-4.0, 4.0)
     return z, csum[:, :, -1].contiguous(), csq[:, :, -1].contiguous(), N
+
+
+def _running_zscore_causal_lag1_prior(
+    sig: torch.Tensor,
+    prior_mean: torch.Tensor,
+    prior_std: torch.Tensor,
+    prior_count: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Strictly causal lag-1 Bayesian-prior z-score over the last dimension of `[B, H, N]`.
+
+    For each position `i`, computes moments from `prior_count` pseudo-observations with
+    `(prior_mean, prior_std)` plus all strictly preceding observations `0..i-1`. Eliminates
+    both the cold-start `z <= sqrt(n-1)` cap on early blocks and multi-block needle
+    self-suppression while converging to exact domain-adaptive running moments as `i >> prior_count`.
+    """
+    B, H, N = sig.shape
+    if N == 0:
+        z0 = sig.new_zeros((B, H), dtype=torch.float32)
+        return sig.new_empty((B, H, 0), dtype=torch.float32), z0, z0.clone(), 0
+    s_f = sig.float()
+    mu0 = prior_mean.float().view(1, H, 1)
+    sd0 = prior_std.float().clamp_min(1e-2).view(1, H, 1)
+    n0 = float(prior_count)
+    p_sum = n0 * mu0
+    p_sq = n0 * (sd0 * sd0 + mu0 * mu0)
+
+    csum = s_f.cumsum(dim=-1)
+    csq = (s_f * s_f).cumsum(dim=-1)
+    sum_prev = F.pad(csum[:, :, :-1], (1, 0), value=0.0)
+    sq_prev = F.pad(csq[:, :, :-1], (1, 0), value=0.0)
+    cnt_eff = n0 + torch.arange(0, N, device=sig.device, dtype=torch.float32).view(1, 1, N)
+
+    mean_eff = (p_sum + sum_prev) / cnt_eff
+    std_eff = ((p_sq + sq_prev) / cnt_eff - mean_eff * mean_eff).clamp_min(1e-4).sqrt()
+    z = ((s_f - mean_eff) / std_eff).clamp(-4.0, 4.0)
+    return z, csum[:, :, -1].contiguous(), csq[:, :, -1].contiguous(), N
+
+
+def _step_running_zscore_lag1_prior(
+    val: torch.Tensor,
+    run_sum: torch.Tensor,
+    run_sq: torch.Tensor,
+    run_cnt: int,
+    prior_mean: torch.Tensor,
+    prior_std: torch.Tensor,
+    prior_count: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Single-step lag-1 Bayesian-prior update matching `_running_zscore_causal_lag1_prior`."""
+    vf = val.float()
+    H = vf.shape[1]
+    mu0 = prior_mean.float().view(1, H)
+    sd0 = prior_std.float().clamp_min(1e-2).view(1, H)
+    n0 = float(prior_count)
+    p_sum = n0 * mu0
+    p_sq = n0 * (sd0 * sd0 + mu0 * mu0)
+
+    cnt_eff = n0 + float(run_cnt)
+    mean_eff = (p_sum + run_sum) / cnt_eff
+    std_eff = ((p_sq + run_sq) / cnt_eff - mean_eff * mean_eff).clamp_min(1e-4).sqrt()
+    z = ((vf - mean_eff) / std_eff).clamp(-4.0, 4.0)
+    return z, run_sum + vf, run_sq + vf * vf, run_cnt + 1
 
 
 def _step_running_zscore(
@@ -341,6 +403,11 @@ class BlockExitConfig:
     keep_reader_layers: tuple[int, ...] = ()  # Uncompressed full-softmax Reader layers (`arXiv:2611.32063`)
     use_integral_state: bool = False  # Opt-in Integral DeltaNet slow EMA state `X_t` (`arXiv:2611.32063`)
     integral_layers: tuple[int, ...] = ()  # Subset of adapted layers using integral state (empty => all adapted)
+    # Ark-GDN V5 upgrades (default to exact V4 behavior when omitted for 100% backward compatibility)
+    router_mlp_rank: int = 0  # Residual 2-layer SiLU bottleneck MLP rank in router (`arXiv:2603.22325`); 0 disables
+    router_prior_count: float = 0.0  # Lag-1 Bayesian-prior virtual block count (e.g. 16.0); 0.0 uses V4 inclusive z-score
+    router_block_carry: float = 0.0  # Causal 2-token block-boundary straddle bridge weight (e.g. 0.25); 0.0 disables
+    allow_neg_eigval: bool = False  # Householder reflection GDN (`beta in (0, 2)`) for state/variable tracking
 
     def __post_init__(self) -> None:
         if self.hc_count < 1:
@@ -380,6 +447,23 @@ class BlockExitConfig:
             raise ValueError(f"router_sem_scale must be > 0, got {self.router_sem_scale}")
         if self.router_hnov_scale < 0.0:
             raise ValueError(f"router_hnov_scale must be >= 0, got {self.router_hnov_scale}")
+        if isinstance(self.router_mlp_rank, bool) or not isinstance(self.router_mlp_rank, int) or self.router_mlp_rank < 0:
+            raise ValueError(f"router_mlp_rank must be a non-negative int, got {self.router_mlp_rank!r}")
+        def _validate_nonneg_f32(val: object, field_name: str) -> None:
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or float(val) < 0.0:
+                raise ValueError(f"{field_name} must be finite and >= 0, got {val!r}")
+            f = float(val)
+            try:
+                f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+            except OverflowError as exc:
+                raise ValueError(f"{field_name} ({val!r}) overflows float32") from exc
+            if not math.isfinite(f32) or (f > 0.0 and f32 == 0.0):
+                raise ValueError(f"{field_name} ({val!r}) overflows or underflows float32")
+
+        _validate_nonneg_f32(self.router_prior_count, "router_prior_count")
+        _validate_nonneg_f32(self.router_block_carry, "router_block_carry")
+        if not isinstance(self.allow_neg_eigval, bool):
+            raise ValueError(f"allow_neg_eigval must be a bool, got {self.allow_neg_eigval!r}")
 
         def _normalize_layer_indices(raw: object, field_name: str) -> tuple[int, ...]:
             if isinstance(raw, (str, bytes)) or not hasattr(raw, "__iter__"):
@@ -599,8 +683,9 @@ class BlockExitLayerCache:
         self.blk_sq = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
         self.blk_cnt = 0
 
-        # Current block decision carried across its B_span eviction steps
+        # Current block decision carried across its B_span eviction steps + prior block's boundary tail score
         self.pending_keep_block = torch.zeros((B, H_kv), device=device, dtype=torch.bool)
+        self.prev_blk_tail = torch.zeros((B, H_kv), device=device, dtype=torch.float32)
 
     def allocated_bytes(self) -> int:
         if self.is_native_recurrent:
@@ -621,7 +706,7 @@ class BlockExitLayerCache:
         gdn_bytes = self.gdn_state.numel() * self.gdn_state.element_size()
         if self.integral_state is not None:
             gdn_bytes += self.integral_state.numel() * self.integral_state.element_size()
-        stats_bytes = self.k_sum.numel() * 4 + 11 * B * H_kv * 4
+        stats_bytes = self.k_sum.numel() * 4 + (12 if self.config.router_block_carry > 0.0 else 11) * B * H_kv * 4
         if self.h_sum is not None:
             stats_bytes += self.h_sum.numel() * 4 + 2 * B * 4
         return sink_bytes + ring_bytes + self.global_kv.allocated_bytes() + gdn_bytes + stats_bytes
@@ -884,18 +969,39 @@ class BlockExitArkGDNLayer(nn.Module):
         inv_dt = dt + torch.log(-torch.expm1(-dt))
         self.dt_bias = nn.Parameter(inv_dt)
         self.b_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=True)
+        if config.allow_neg_eigval:
+            # Start safely inside (0, 1): 2 * sigmoid(-1.0) ~= 0.538 so step-0 dynamics stay gentle,
+            # while heads that need Householder reflections can learn beta in (1, 2).
+            nn.init.constant_(self.b_proj.bias, -1.0)
         self.gdn_scale = nn.Parameter(torch.full((1, self.num_heads, 1, self.head_dim), math.sqrt(self.head_dim)))
 
-        # 3. Causal Block-Exit Router: bounded router_sem_scale*tanh(router_proj(h)) + weights on [k_nov_z, win_mid_z, v_norm_z]
+        # 3. Causal Block-Exit Router: semantic linear + optional V5 2-layer SiLU bottleneck MLP
         self.router_proj = nn.Linear(self.hidden_size, self.num_kv_heads, bias=True)
         nn.init.zeros_(self.router_proj.weight)
         nn.init.zeros_(self.router_proj.bias)
+        if config.router_mlp_rank > 0:
+            self.router_mlp_a: nn.Linear | None = nn.Linear(self.hidden_size, config.router_mlp_rank, bias=False)
+            self.router_mlp_b: nn.Linear | None = nn.Linear(config.router_mlp_rank, self.num_kv_heads, bias=False)
+            nn.init.zeros_(self.router_mlp_b.weight)
+        else:
+            self.router_mlp_a = None
+            self.router_mlp_b = None
         self.router_stat_weights = nn.Parameter(
             torch.tensor([[1.0, 0.5, 0.3]] * self.num_kv_heads, dtype=torch.float32)
         )
         self.router_threshold = nn.Parameter(
             torch.full((self.num_kv_heads,), config.default_router_threshold, dtype=torch.float32)
         )
+        if config.router_prior_count > 0.0:
+            self.router_blk_prior_mean: nn.Parameter | None = nn.Parameter(
+                torch.zeros((self.num_kv_heads,), dtype=torch.float32)
+            )
+            self.router_blk_prior_std: nn.Parameter | None = nn.Parameter(
+                torch.ones((self.num_kv_heads,), dtype=torch.float32)
+            )
+        else:
+            self.router_blk_prior_mean = None
+            self.router_blk_prior_std = None
 
         # 4. Exact partition-ratio merge gate: w_E = sigmoid(ms * (lse_E - log(|D(t)|) - s_gdn))
         self.mass_proj = nn.Linear(self.hidden_size, self.num_heads, bias=True)
@@ -934,8 +1040,10 @@ class BlockExitArkGDNLayer(nn.Module):
             "b_proj",
             "gdn_scale",
             "router_proj",
+            "router_mlp_",
             "router_stat_weights",
             "router_threshold",
+            "router_blk_prior_",
             "mass_proj",
             "raw_mass_scale",
             "integral_",
@@ -961,6 +1069,14 @@ class BlockExitArkGDNLayer(nn.Module):
         a = _safe_linear(self.a_proj, x).float()
         return -torch.exp(self.A_log.float()) * F.softplus(a + self.dt_bias.float())
 
+    def _compute_raw_router_sem(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute raw per-KV-head semantic router logits `[B, T, H_kv]` in FP32."""
+        raw = _safe_linear(self.router_proj, x)
+        if self.router_mlp_a is not None and self.router_mlp_b is not None:
+            mid = F.silu(_safe_linear(self.router_mlp_a, x))
+            raw = raw + _safe_linear(self.router_mlp_b, mid)
+        return raw.float()
+
     def _project_gdn_qkv(
         self, x: torch.Tensor, q_raw: torch.Tensor, k_raw: torch.Tensor, v_raw: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -983,6 +1099,7 @@ class BlockExitArkGDNLayer(nn.Module):
         *,
         routing_policy: RoutingPolicy,
         global_kv_budget: float | None,
+        return_raw_blk_scores: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -993,16 +1110,17 @@ class BlockExitArkGDNLayer(nn.Module):
         torch.Tensor,
         int,
         torch.Tensor,
+        torch.Tensor,
     ]:
         """Score every block that has started exiting (`j_0 + W <= T`) using strictly causal features.
 
         Args:
-            partial_scores: [B, H_kv, T] float32 (already contains router_sem_scale*tanh(router_proj) + w0*z(k_nov) + w2*z(v_norm))
+            partial_scores: [B, H_kv, T] float32 (already contains semantic + w0*z(k_nov) + w2*z(v_norm) + h_nov)
             win_mid:        [B, H_kv, T] float32 realized attention mass received from [j+win_min_d, j+win_obs_w)
 
         Returns:
             keep_global:    [B, H_kv, T] bool (True ONLY for promoted tokens in exited blocks j <= T - 1 - W)
-            z_blk_scores:   [B, H_kv, n_decided_blocks] float32 causally z-normalized block scores
+            z_blk_scores:   [B, H_kv, n_decided_blocks] float32 causally z-normalized block scores (or raw when `return_raw_blk_scores=True`)
             wmid_sum:       [B, H_kv] float32 running sum over finalized tokens in decided blocks
             wmid_sq:        [B, H_kv] float32 running sq sum over finalized tokens in decided blocks
             wmid_cnt:       int number of tokens in decided blocks
@@ -1010,6 +1128,7 @@ class BlockExitArkGDNLayer(nn.Module):
             blk_sq:         [B, H_kv] float32 running sq sum over decided block scores
             blk_cnt:        int number of decided blocks
             last_keep_blk:  [B, H_kv] bool decision of the last decided block (for mid-block prefill->decode handoff)
+            last_blk_tail:  [B, H_kv] float32 clamped max boundary tail score of the last decided block
         """
         B, H_kv, T = partial_scores.shape
         device = partial_scores.device
@@ -1035,6 +1154,7 @@ class BlockExitArkGDNLayer(nn.Module):
                 zero_stat.clone(),
                 0,
                 last_keep,
+                zero_stat.clone(),
             )
 
         n_evicted = evict_end - S
@@ -1049,13 +1169,26 @@ class BlockExitArkGDNLayer(nn.Module):
         w1 = self.router_stat_weights[:, 1].float().view(1, H_kv, 1)
         tok_scores = partial_scores[:, :, S:decided_end] + w1 * z_wmid
 
-        # Contiguous B_span block score = top-2 mean within each block, then causal running z-score.
-        # Note: running z-score of the n-th block is bounded by sqrt(n - 1), so blocks 0 and 1
-        # (z <= 0 and z <= 1) stay below thresholds > 1 under streaming threshold routing.
+        # Contiguous B_span block score = top-2 mean within each block + optional causal 2-token straddle bridge.
         blk_views = tok_scores.view(B, H_kv, n_decided_blocks, B_span)
         k_pool = min(2, B_span)
         blk_scores = blk_views.topk(k_pool, dim=-1).values.mean(dim=-1)  # [B, H_kv, n_decided_blocks]
-        z_blk, blk_sum, blk_sq, blk_cnt = _running_zscore_causal(blk_scores)
+        tail_hi = blk_views[:, :, :, -k_pool:].amax(dim=-1).clamp_min(0.0)  # [B, H_kv, n_decided_blocks]
+        last_blk_tail = tail_hi[:, :, -1].contiguous()
+        if self.config.router_block_carry > 0.0:
+            prev_tail = F.pad(tail_hi[:, :, :-1], (1, 0), value=0.0)
+            blk_scores = blk_scores + float(self.config.router_block_carry) * prev_tail
+
+        if self.config.router_prior_count > 0.0:
+            assert self.router_blk_prior_mean is not None and self.router_blk_prior_std is not None
+            z_blk, blk_sum, blk_sq, blk_cnt = _running_zscore_causal_lag1_prior(
+                blk_scores,
+                self.router_blk_prior_mean,
+                self.router_blk_prior_std,
+                self.config.router_prior_count,
+            )
+        else:
+            z_blk, blk_sum, blk_sq, blk_cnt = _running_zscore_causal(blk_scores)
 
         if routing_policy == "topk":
             frac = self.config.target_global_kv_budget if global_kv_budget is None else global_kv_budget
@@ -1073,7 +1206,19 @@ class BlockExitArkGDNLayer(nn.Module):
         # Expand block decisions back to token positions [S : evict_end] (only tokens that actually exited!)
         expanded = keep_blks.unsqueeze(-1).expand(B, H_kv, n_decided_blocks, B_span).reshape(B, H_kv, -1)
         keep_global[:, :, S:evict_end] = expanded[:, :, :n_evicted]
-        return keep_global, z_blk, wmid_sum, wmid_sq, wmid_cnt, blk_sum, blk_sq, blk_cnt, last_keep
+        out_scores = blk_scores if return_raw_blk_scores else z_blk
+        return (
+            keep_global,
+            out_scores,
+            wmid_sum,
+            wmid_sq,
+            wmid_cnt,
+            blk_sum,
+            blk_sq,
+            blk_cnt,
+            last_keep,
+            last_blk_tail,
+        )
 
     def _forward_decode(
         self,
@@ -1151,10 +1296,26 @@ class BlockExitArkGDNLayer(nn.Module):
                     )
                     blk_tok_scores.append(lc.ring_partial_score[:, :, slot_bi] + w1 * z_wm)
                 blk_t = torch.stack(blk_tok_scores, dim=-1)  # [B, H_kv, B_span]
-                blk_score = blk_t.topk(min(2, B_span), dim=-1).values.mean(dim=-1)  # [B, H_kv]
-                z_blk, lc.blk_sum, lc.blk_sq, lc.blk_cnt = _step_running_zscore(
-                    blk_score, lc.blk_sum, lc.blk_sq, lc.blk_cnt
-                )
+                k_pool = min(2, B_span)
+                blk_score = blk_t.topk(k_pool, dim=-1).values.mean(dim=-1)  # [B, H_kv]
+                if self.config.router_block_carry > 0.0:
+                    blk_score = blk_score + float(self.config.router_block_carry) * lc.prev_blk_tail
+                lc.prev_blk_tail = blk_t[:, :, -k_pool:].amax(dim=-1).clamp_min(0.0)
+                if self.config.router_prior_count > 0.0:
+                    assert self.router_blk_prior_mean is not None and self.router_blk_prior_std is not None
+                    z_blk, lc.blk_sum, lc.blk_sq, lc.blk_cnt = _step_running_zscore_lag1_prior(
+                        blk_score,
+                        lc.blk_sum,
+                        lc.blk_sq,
+                        lc.blk_cnt,
+                        self.router_blk_prior_mean,
+                        self.router_blk_prior_std,
+                        self.config.router_prior_count,
+                    )
+                else:
+                    z_blk, lc.blk_sum, lc.blk_sq, lc.blk_cnt = _step_running_zscore(
+                        blk_score, lc.blk_sum, lc.blk_sq, lc.blk_cnt
+                    )
                 if force_routing == "window_only":
                     lc.pending_keep_block.zero_()
                 else:
@@ -1185,10 +1346,18 @@ class BlockExitArkGDNLayer(nn.Module):
                     lam_h,
                     keep_mask=keep_j.unsqueeze(1),
                     state=(lc.gdn_state, lc.integral_state),
+                    allow_neg_eigval=self.config.allow_neg_eigval,
                 )
             else:
                 _, lc.gdn_state = gdn_decode_step(
-                    q_dummy, k_r_ev, v_r_ev, g_ev, b_ev, keep_mask=keep_j.unsqueeze(1), state=lc.gdn_state
+                    q_dummy,
+                    k_r_ev,
+                    v_r_ev,
+                    g_ev,
+                    b_ev,
+                    keep_mask=keep_j.unsqueeze(1),
+                    state=lc.gdn_state,
+                    allow_neg_eigval=self.config.allow_neg_eigval,
                 )
             lc.d_eff = lc.d_eff * torch.exp(g_ev[:, 0].float().clamp(min=-80.0)) + (~keep_j).to(torch.float32)
 
@@ -1211,7 +1380,7 @@ class BlockExitArkGDNLayer(nn.Module):
         z_vnorm, lc.vnorm_sum, lc.vnorm_sq, _ = _step_running_zscore(
             vnorm_log, lc.vnorm_sum, lc.vnorm_sq, lc.write_non_sink_cnt
         )
-        raw_rp = _safe_linear(self.router_proj, x.detach())[:, 0].float()
+        raw_rp = self._compute_raw_router_sem(x.detach())[:, 0]
         if self.config.router_sem_mode == "zscore":
             z_rp, lc.rp_sum, lc.rp_sq, _ = _step_running_zscore(
                 raw_rp, lc.rp_sum, lc.rp_sq, lc.write_non_sink_cnt
@@ -1438,7 +1607,7 @@ class BlockExitArkGDNLayer(nn.Module):
             z_vnorm, vnorm_sum_end, vnorm_sq_end, _ = _running_zscore_causal(vnorm_log)
 
             ws = self.router_stat_weights.float()
-            raw_rp = _safe_linear(self.router_proj, x[:, S_eff:].detach()).transpose(1, 2).float()
+            raw_rp = self._compute_raw_router_sem(x[:, S_eff:].detach()).transpose(1, 2)
             if self.config.router_sem_mode == "zscore":
                 z_rp, rp_sum_end, rp_sq_end, _ = _running_zscore_causal(raw_rp)
                 r_sem = self.config.router_sem_scale * z_rp
@@ -1482,11 +1651,21 @@ class BlockExitArkGDNLayer(nn.Module):
             blk_sq = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
             blk_cnt = 0
             last_keep_blk = torch.zeros((B, H_kv), device=x.device, dtype=torch.bool)
+            last_blk_tail = torch.zeros((B, H_kv), device=x.device, dtype=torch.float32)
         else:
-            keep_global, _, wmid_sum, wmid_sq, wmid_cnt, blk_sum, blk_sq, blk_cnt, last_keep_blk = (
-                self._score_and_mask_blocks(
-                    partial_scores, win_mid, routing_policy=routing_policy, global_kv_budget=global_kv_budget
-                )
+            (
+                keep_global,
+                _,
+                wmid_sum,
+                wmid_sq,
+                wmid_cnt,
+                blk_sum,
+                blk_sq,
+                blk_cnt,
+                last_keep_blk,
+                last_blk_tail,
+            ) = self._score_and_mask_blocks(
+                partial_scores, win_mid, routing_policy=routing_policy, global_kv_budget=global_kv_budget
             )
 
         # 4. Global packed RoPE attention strictly over promoted keys j <= t - W!
@@ -1536,13 +1715,28 @@ class BlockExitArkGDNLayer(nn.Module):
             if self.has_integral_state:
                 lam_h = torch.sigmoid(self.integral_lambda_logit.float())
                 o_gdn, o_int, final_pair = integral_gdn_prefill(
-                    q_r, k_sh, v_sh, g_sh, b_sh, lam_h, keep_mask=None, output_final_state=(lc is not None)
+                    q_r,
+                    k_sh,
+                    v_sh,
+                    g_sh,
+                    b_sh,
+                    lam_h,
+                    keep_mask=None,
+                    output_final_state=(lc is not None),
+                    allow_neg_eigval=self.config.allow_neg_eigval,
                 )
                 if final_pair is not None:
                     final_gdn_state, final_int_state = final_pair
             else:
                 o_gdn, final_gdn_state = gdn_prefill(
-                    q_r, k_sh, v_sh, g_sh, b_sh, keep_mask=None, output_final_state=(lc is not None)
+                    q_r,
+                    k_sh,
+                    v_sh,
+                    g_sh,
+                    b_sh,
+                    keep_mask=None,
+                    output_final_state=(lc is not None),
+                    allow_neg_eigval=self.config.allow_neg_eigval,
                 )
             if force_routing in ("window_only", "no_gdn"):
                 o_merged = o_E
@@ -1597,6 +1791,7 @@ class BlockExitArkGDNLayer(nn.Module):
             lc.blk_sq.copy_(blk_sq)
             lc.blk_cnt = blk_cnt
             lc.pending_keep_block.copy_(last_keep_blk)
+            lc.prev_blk_tail.copy_(last_blk_tail)
 
             # Populate W-slot ring buffer with the last min(non_sink_n, W) non-sink tokens!
             if non_sink_n > 0:

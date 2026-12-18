@@ -17,6 +17,8 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
+import struct
 import sys
 import time
 from pathlib import Path
@@ -72,6 +74,29 @@ def _build_eval_conv_kwargs(ad_cfg: dict) -> dict:
         if not isinstance(raw_flag, bool):
             raise ValueError(f"adapter_config.json use_integral_state must be bool, got {raw_flag!r}")
         conv_kw["use_integral_state"] = raw_flag
+    if "router_mlp_rank" in ad_cfg:
+        raw_mlp = ad_cfg["router_mlp_rank"]
+        if isinstance(raw_mlp, bool) or not isinstance(raw_mlp, int) or raw_mlp < 0:
+            raise ValueError(f"adapter_config.json router_mlp_rank must be non-negative int, got {raw_mlp!r}")
+        conv_kw["router_mlp_rank"] = raw_mlp
+    for fk in ("router_prior_count", "router_block_carry"):
+        if fk in ad_cfg:
+            raw_f = ad_cfg[fk]
+            if isinstance(raw_f, bool) or not isinstance(raw_f, (int, float)) or not math.isfinite(raw_f) or float(raw_f) < 0.0:
+                raise ValueError(f"adapter_config.json {fk} must be finite non-negative float, got {raw_f!r}")
+            f = float(raw_f)
+            try:
+                f32 = struct.unpack("<f", struct.pack("<f", f))[0]
+            except OverflowError as exc:
+                raise ValueError(f"adapter_config.json {fk} ({raw_f!r}) overflows float32") from exc
+            if not math.isfinite(f32) or (f > 0.0 and f32 == 0.0):
+                raise ValueError(f"adapter_config.json {fk} ({raw_f!r}) overflows or underflows float32")
+            conv_kw[fk] = f
+    if "allow_neg_eigval" in ad_cfg:
+        raw_neg = ad_cfg["allow_neg_eigval"]
+        if not isinstance(raw_neg, bool):
+            raise ValueError(f"adapter_config.json allow_neg_eigval must be bool, got {raw_neg!r}")
+        conv_kw["allow_neg_eigval"] = raw_neg
     return conv_kw
 
 
