@@ -848,6 +848,37 @@ def eval_streaming_niah(
     return hits, len(codes)
 
 
+def _resolve_v5_flags(args: argparse.Namespace) -> tuple[int, float, float, bool, bool, float, float, int]:
+    """Resolve V5.1 CLI defaults while keeping explicit overrides intact.
+
+    Empirically verified on Qwen/Qwen3-4B (116-probe Prose+Code RULER + M3TiS D=128):
+    Householder GDN (`allow_neg_eigval=True`) doubles Code VT (2/8 -> 4/8..5/8, beating
+    full-KV teacher 3/8) and lifts 64K M3TiS NIAH 2/3 -> 3/3 at zero parameter or prefill
+    cost. All experimental prose-domain router changes (`router_mlp_rank`, `router_prior_count`,
+    `router_block_carry`, `value_weighted_oracle`, `router_listnet_weight`, `stage3_router_weight`)
+    remain supported as explicit opt-in flags rather than `--v5` defaults so OOD code routing
+    keeps V4's centered-BCE generalization.
+    """
+    router_mlp_rank = 0 if args.router_mlp_rank is None else int(args.router_mlp_rank)
+    router_prior_count = 0.0 if args.router_prior_count is None else float(args.router_prior_count)
+    router_block_carry = 0.0 if args.router_block_carry is None else float(args.router_block_carry)
+    allow_neg_eigval = bool(args.v5) if args.allow_neg_eigval is None else bool(args.allow_neg_eigval)
+    value_weighted_oracle = False if args.value_weighted_oracle is None else bool(args.value_weighted_oracle)
+    router_listnet_weight = 0.0 if args.router_listnet_weight is None else float(args.router_listnet_weight)
+    stage3_router_weight = 0.0 if args.stage3_router_weight is None else float(args.stage3_router_weight)
+    stage3_router_layers = int(args.stage3_router_layers)
+    return (
+        router_mlp_rank,
+        router_prior_count,
+        router_block_carry,
+        allow_neg_eigval,
+        value_weighted_oracle,
+        router_listnet_weight,
+        stage3_router_weight,
+        stage3_router_layers,
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Path B v2: Frozen-Backbone Block-Exit Ark-GDN Side-Adapter Distillation")
     p.add_argument("--model", required=True, help="HF model id or path (e.g. Qwen/Qwen3-0.6B, Qwen/Qwen3-1.7B, Qwen/Qwen3-4B)")
@@ -926,14 +957,14 @@ def main() -> None:
     p.add_argument("--keep-reader-layers", nargs="*", type=int, default=[], help="Global full-attention layer indices to keep as unadapted full-softmax Readers (arXiv:2611.01909)")
     p.add_argument("--use-integral-state", action="store_true", help="Enable dual-timescale Integral DeltaNet state on adapted layers (or --integral-layers subset)")
     p.add_argument("--integral-layers", nargs="*", type=int, default=[], help="Optional subset of adapted layer indices using Integral DeltaNet (requires --use-integral-state)")
-    p.add_argument("--v5", action="store_true", help="Enable Ark-GDN V5 defaults (router_mlp_rank=64, router_prior_count=16, router_block_carry=0.25, allow_neg_eigval, value-weighted oracle, ListNet=0.5, Stage-3 router co-train=0.15)")
-    p.add_argument("--router-mlp-rank", type=int, default=None, help="V5 residual 2-layer SiLU bottleneck MLP rank in router (default: 64 with --v5, else 0)")
-    p.add_argument("--router-prior-count", type=float, default=None, help="V5 lag-1 Bayesian-prior virtual block count (default: 16.0 with --v5, else 0.0)")
-    p.add_argument("--router-block-carry", type=float, default=None, help="V5 causal 2-token boundary straddle bridge weight (default: 0.25 with --v5, else 0.0)")
+    p.add_argument("--v5", action="store_true", help="Enable Ark-GDN V5.1 defaults (Householder allow_neg_eigval GDN on top of V4's domain-general centered-BCE router; experimental V5 router options remain opt-in via explicit flags)")
+    p.add_argument("--router-mlp-rank", type=int, default=None, help="Optional V5 residual 2-layer SiLU bottleneck MLP rank in router (default: 0; opt in e.g. 64 on mixed-domain corpora)")
+    p.add_argument("--router-prior-count", type=float, default=None, help="Optional V5 lag-1 Bayesian-prior virtual block count (default: 0.0; opt in e.g. 16.0 on matched-domain corpora)")
+    p.add_argument("--router-block-carry", type=float, default=None, help="Optional V5 causal 2-token boundary straddle bridge weight (default: 0.0; opt in e.g. 0.25)")
     p.add_argument("--allow-neg-eigval", action=argparse.BooleanOptionalAction, default=None, help="V5 Householder reflection GDN beta in (0, 2) (default: True with --v5, else False)")
-    p.add_argument("--value-weighted-oracle", action=argparse.BooleanOptionalAction, default=None, help="V5 value-norm-weighted attention-impact router oracle (default: True with --v5, else False)")
-    p.add_argument("--router-listnet-weight", type=float, default=None, help="V5 ListNet ranking KL weight in router loss (default: 0.5 with --v5, else 0.0)")
-    p.add_argument("--stage3-router-weight", type=float, default=None, help="V5 Stage 3 auxiliary Teacher-TLCE router co-training weight (default: 0.15 with --v5, else 0.0)")
+    p.add_argument("--value-weighted-oracle", action=argparse.BooleanOptionalAction, default=None, help="Optional V5 value-norm-weighted attention-impact router oracle (default: False)")
+    p.add_argument("--router-listnet-weight", type=float, default=None, help="Optional V5 ListNet ranking KL weight in router loss (default: 0.0; opt in e.g. 0.5)")
+    p.add_argument("--stage3-router-weight", type=float, default=None, help="Optional V5 Stage 3 auxiliary Teacher-TLCE router co-training weight (default: 0.0; opt in e.g. 0.15)")
     p.add_argument("--stage3-router-layers", type=int, default=4, help="V5 adapted layers per microbatch for Stage 3 router co-training (default: 4)")
     p.add_argument("--eval-batches", type=int, default=8)
     p.add_argument("--log-every", type=int, default=20, help="Print live step progress every N steps (0 disables)")
@@ -1004,14 +1035,16 @@ def main() -> None:
         raise ValueError(f"--router-sem-scale must be > 0, got {router_sem_scale}")
     if router_hnov_scale < 0.0:
         raise ValueError(f"--router-hnov-scale must be >= 0, got {router_hnov_scale}")
-    router_mlp_rank = (64 if args.v5 else 0) if args.router_mlp_rank is None else int(args.router_mlp_rank)
-    router_prior_count = (16.0 if args.v5 else 0.0) if args.router_prior_count is None else float(args.router_prior_count)
-    router_block_carry = (0.25 if args.v5 else 0.0) if args.router_block_carry is None else float(args.router_block_carry)
-    allow_neg_eigval = bool(args.v5) if args.allow_neg_eigval is None else bool(args.allow_neg_eigval)
-    value_weighted_oracle = bool(args.v5) if args.value_weighted_oracle is None else bool(args.value_weighted_oracle)
-    router_listnet_weight = (0.5 if args.v5 else 0.0) if args.router_listnet_weight is None else float(args.router_listnet_weight)
-    stage3_router_weight = (0.15 if args.v5 else 0.0) if args.stage3_router_weight is None else float(args.stage3_router_weight)
-    stage3_router_layers = int(args.stage3_router_layers)
+    (
+        router_mlp_rank,
+        router_prior_count,
+        router_block_carry,
+        allow_neg_eigval,
+        value_weighted_oracle,
+        router_listnet_weight,
+        stage3_router_weight,
+        stage3_router_layers,
+    ) = _resolve_v5_flags(args)
     if router_mlp_rank < 0:
         raise ValueError(f"--router-mlp-rank must be >= 0, got {router_mlp_rank}")
     if not math.isfinite(router_prior_count) or router_prior_count < 0.0:

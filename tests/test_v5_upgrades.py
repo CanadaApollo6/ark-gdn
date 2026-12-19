@@ -707,3 +707,65 @@ def test_v5_load_side_adapter_strict_m3tis_parity_and_empty_calib(tmp_path):
     )
     changed = [not torch.equal(blk.mixer.router_mlp_b.weight, wb) for blk, wb in zip(m_res.layers, w_before)]
     assert changed == [False, False, True, False], f"expected only layer 2 co-trained on start_step=2, got {changed}"
+
+
+def test_v5_1_defaults_and_v3_export(tmp_path: Path):
+    """V5.1 --v5 defaults disable OOD-prone MLP & prose prior while keeping carry, Householder GDN & v3 export."""
+    import argparse
+    import importlib.util
+    from safetensors.torch import load_file
+
+    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "distill_side_adapter.py"
+    spec = importlib.util.spec_from_file_location("distill_cli_v51", cli_path)
+    assert spec is not None and spec.loader is not None
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    def _ns(**over):
+        base = dict(
+            v5=True,
+            router_mlp_rank=None,
+            router_prior_count=None,
+            router_block_carry=None,
+            allow_neg_eigval=None,
+            value_weighted_oracle=None,
+            router_listnet_weight=None,
+            stage3_router_weight=None,
+            stage3_router_layers=4,
+        )
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    # Default --v5 -> V5.1 (Householder allow_neg_eigval=True on top of V4's domain-general router)
+    assert cli._resolve_v5_flags(_ns()) == (0, 0.0, 0.0, True, False, 0.0, 0.0, 4)
+    # Explicit opt-in still enables any V5 experimental router knob
+    assert cli._resolve_v5_flags(
+        _ns(
+            router_mlp_rank=64,
+            router_prior_count=16.0,
+            router_block_carry=0.25,
+            value_weighted_oracle=True,
+            router_listnet_weight=0.5,
+            stage3_router_weight=0.15,
+        )
+    ) == (64, 16.0, 0.25, True, True, 0.5, 0.15, 4)
+    # Without --v5 -> pure V4 defaults
+    assert cli._resolve_v5_flags(_ns(v5=False)) == (0, 0.0, 0.0, False, False, 0.0, 0.0, 4)
+
+    # V5.1 config exports m3tis_adapter_version == 3 with no router_mlp / prior tensors and round-trips cleanly
+    cfg = _v5_cfg(router_mlp_rank=0, router_prior_count=0.0, router_block_carry=0.0, allow_neg_eigval=True)
+    m = BlockExitArkGDNForCausalLM(cfg)
+    out_dir = tmp_path / "v51_export"
+    export_side_adapter(m, out_dir)
+    meta = json.loads((out_dir / "adapter_config.json").read_text())
+    assert meta["m3tis_adapter_version"] == 3
+    assert meta["router_mlp_rank"] == 0
+    assert meta["router_prior_count"] == 0.0
+    assert meta["router_block_carry"] == 0.0
+    assert meta["allow_neg_eigval"] is True
+    sd = load_file(str(out_dir / "ark_gdn_adapter.safetensors"))
+    assert not any("router_mlp" in k or "router_blk_prior" in k for k in sd)
+
+    dst = BlockExitArkGDNForCausalLM(cfg)
+    load_side_adapter(dst, out_dir)
+    assert torch.equal(dst.layers[0].mixer.router_proj.weight, m.layers[0].mixer.router_proj.weight)
